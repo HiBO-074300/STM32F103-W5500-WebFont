@@ -19,8 +19,7 @@
 extern "C" {
 #endif
 
-/* 静态网络参数：网页测试页地址 http://192.168.97.138/ */
-#define NET_MAC_ADDR  0x02, 0x08, 0xDC, 0x11, 0x22, 0x38
+/* 上电默认网络参数（仅在 devcfg 校验失败时使用；MAC 由芯片 UID 派生） */
 #define NET_IP_ADDR   192, 168, 97, 138
 #define NET_MASK_ADDR 255, 255, 255, 0
 #define NET_GW_ADDR   192, 168, 97, 1

@@ -12,6 +12,7 @@
   ******************************************************************************
   */
 #include "http_server.h"
+#include "net_socket.h"
 #include "w5500_port.h"
 #include "netcfg.h"
 #include "Fontlib.h"
@@ -22,7 +23,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define HTTP_SOCKET     0u
+#define HTTP_SOCKET     NET_SOCK_HTTP
 #define HTTP_PORT       80u
 #define HTTP_REQ_SIZE   512u
 #define HTTP_SEND_CHUNK 1024u

@@ -28,6 +28,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "w5500_port.h"
+#include "devcfg.h"
 #include "netcfg.h"
 #include "http_server.h"
 #include "discovery.h"
@@ -108,6 +109,8 @@ int main(void)
     uint8_t dummy_font[32];
     (void)Read_One_Font(0xA1A1u, dummy_font, FONT_SIZE_15x16);
   }
+  /* 先加载 Flash 配置（含 UID 派生 MAC），再初始化 W5500 */
+  devcfg_init();
   if (w5500_port_init() == 0)
   {
     Error_Handler();

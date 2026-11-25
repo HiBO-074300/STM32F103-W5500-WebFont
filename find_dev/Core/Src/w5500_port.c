@@ -6,6 +6,7 @@
   ******************************************************************************
   */
 #include "w5500_port.h"
+#include "devcfg.h"
 #include "main.h"
 #include "spi.h"
 #include "wizchip_conf.h"
@@ -96,11 +97,7 @@ uint8_t w5500_port_init(void)
     /* 每个 socket 的 TX/RX 各 2KB，8 个 socket 共 16KB */
     uint8_t txsize[8] = { 2, 2, 2, 2, 2, 2, 2, 2 };
     uint8_t rxsize[8] = { 2, 2, 2, 2, 2, 2, 2, 2 };
-    const uint8_t mac[6] = { NET_MAC_ADDR };
-    const uint8_t ip[4]  = { NET_IP_ADDR };
-    const uint8_t sn[4]  = { NET_MASK_ADDR };
-    const uint8_t gw[4]  = { NET_GW_ADDR };
-    const uint8_t dns[4] = { NET_DNS_ADDR };
+    const devcfg_t *cfg = devcfg_get();
     wiz_NetInfo netinfo;
 
     w5500_hw_reset();
@@ -122,12 +119,12 @@ uint8_t w5500_port_init(void)
     }
 
     memset(&netinfo, 0, sizeof(netinfo));
-    memcpy(netinfo.mac, mac, 6);
-    memcpy(netinfo.ip, ip, 4);
-    memcpy(netinfo.sn, sn, 4);
-    memcpy(netinfo.gw, gw, 4);
-    memcpy(netinfo.dns, dns, 4);
-    netinfo.dhcp = NETINFO_STATIC;
+    memcpy(netinfo.mac, cfg->mac, 6);
+    memcpy(netinfo.ip, cfg->ip, 4);
+    memcpy(netinfo.sn, cfg->sn, 4);
+    memcpy(netinfo.gw, cfg->gw, 4);
+    memcpy(netinfo.dns, cfg->dns, 4);
+    netinfo.dhcp = (cfg->mode == DEVCFG_MODE_DHCP) ? NETINFO_DHCP : NETINFO_STATIC;
     wizchip_setnetinfo(&netinfo);
 
     /* 允许 socket 事件拉低 INTn，供 EXTI0 指示网络活动 */

@@ -43,3 +43,7 @@ desktop.ini
 .vscode/
 *.code-workspace
 *~
+
+# ---- Python 上位机缓存 ----
+__pycache__/
+*.pyc

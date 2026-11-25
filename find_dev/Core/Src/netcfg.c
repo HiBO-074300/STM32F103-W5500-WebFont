@@ -8,6 +8,8 @@
   ******************************************************************************
   */
 #include "netcfg.h"
+#include "devcfg.h"
+#include "net_socket.h"
 #include "w5500_port.h"
 #include "main.h"
 #include "w5500.h"
@@ -15,7 +17,7 @@
 
 #include <string.h>
 
-#define DHCP_SOCKET         2u
+#define DHCP_SOCKET         NET_SOCK_DHCP
 #define DHCP_CLIENT_PORT    68u
 #define DHCP_SERVER_PORT    67u
 #define DHCP_PKT_SIZE       320u
@@ -53,7 +55,7 @@ static uint8_t g_offer_sn[4];
 static uint8_t g_offer_gw[4];
 static uint8_t g_offer_sid[4];
 
-static const uint8_t s_mac[6] = { NET_MAC_ADDR };
+static uint8_t s_mac[6];   /* 上电由 netcfg_init() 从 devcfg 载入，保证 DHCP 报文中 MAC 唯一 */
 static const uint8_t s_zero[4] = { 0u, 0u, 0u, 0u };
 static const uint8_t s_bcast[4] = { 255u, 255u, 255u, 255u };
 
@@ -291,17 +293,24 @@ static void dhcp_poll(void)
 /*============================= 对外接口 =====================================*/
 void netcfg_init(void)
 {
-    const uint8_t dns[4] = { NET_DNS_ADDR };
+    const devcfg_t *cfg = devcfg_get();
 
     memset(&g_cfg, 0, sizeof(g_cfg));
     memset(&g_static_backup, 0, sizeof(g_static_backup));
-    getSIPR(g_cfg.ip);
-    getSUBR(g_cfg.sn);
-    getGAR(g_cfg.gw);
-    memcpy(g_cfg.dns, dns, 4);
-    g_cfg.mode = NETCFG_MODE_STATIC;
+    memcpy(s_mac, cfg->mac, 6);
+    memcpy(g_cfg.ip, cfg->ip, 4);
+    memcpy(g_cfg.sn, cfg->sn, 4);
+    memcpy(g_cfg.gw, cfg->gw, 4);
+    memcpy(g_cfg.dns, cfg->dns, 4);
+    g_cfg.mode = (cfg->mode == DEVCFG_MODE_DHCP) ?
+                 NETCFG_MODE_DHCP : NETCFG_MODE_STATIC;
     g_cfg.status = NETCFG_ST_READY;
     memcpy(&g_static_backup, &g_cfg, sizeof(g_static_backup));
+
+    if (g_cfg.mode == NETCFG_MODE_DHCP)
+    {
+        dhcp_start();
+    }
 }
 
 void netcfg_poll(void)
@@ -324,6 +333,9 @@ uint8_t netcfg_apply(uint8_t mode, const uint8_t *ip,
     {
         return 1u;
     }
+
+    /* 同步到持久化缓存（DHCP 模式保存的是静态回退参数），Flash 写入由调用方完成 */
+    devcfg_set_net(mode, ip, sn, gw);
 
     if (mode == NETCFG_MODE_DHCP)
     {

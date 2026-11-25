@@ -11,9 +11,11 @@
              SET   = dhcp[1] ip[4] sn[4] gw[4]（新版 13B）
                      或 ip[4]（旧版 4B，仅改 IP）
              SET_NAME = name[GBK, 1..32B]（设备名称，上位机限长 32 字节）
+             SET_ALL  = dhcp[1] ip[4] sn[4] gw[4] name[1..32B]
+                        「保存配置」一次写入全部参数，只回一个 ACK
              ACK   = result[1]  (0=成功)
 
-type: 1=DISCOVER  2=REPLY  3=SET  4=ACK  5=SET_NAME
+type: 1=DISCOVER  2=REPLY  3=SET  4=ACK  5=SET_NAME  6=SET_ALL
 target/src: 6 字节设备标识（设备用 MAC），全 FF 表示广播。
 回复须带回相同 session，src 填自身 MAC，便于多设备区分。
 """
@@ -32,9 +34,8 @@ VERSION_V1 = 1
 VERSION = 2
 MSG_DISCOVER = 1
 MSG_REPLY = 2
-MSG_SET = 3
 MSG_ACK = 4
-MSG_SET_NAME = 5
+MSG_SET_ALL = 6
 
 NAME_MAX = 32            # name[32]，GBK 编码后的字节上限
 
@@ -227,17 +228,15 @@ class App:
         self.new_gw = tk.StringVar(value='')
         ttk.Entry(cfg, textvariable=self.new_gw, width=16).grid(
             row=3, column=1, sticky=tk.W, pady=3)
-        ttk.Button(cfg, text='写入配置', command=self.set_device_ip).grid(
-            row=4, column=0, columnspan=2, sticky=tk.EW, pady=(6, 0))
-        ttk.Label(cfg, text='设备名称：').grid(row=5, column=0, sticky=tk.W, pady=3)
+        ttk.Label(cfg, text='设备名称：').grid(row=4, column=0, sticky=tk.W, pady=3)
         self.new_name = tk.StringVar(value='')
         self.new_name.trace_add('write', self._limit_name)
         ttk.Entry(cfg, textvariable=self.new_name, width=16).grid(
-            row=5, column=1, sticky=tk.W, pady=3)
-        ttk.Button(cfg, text='写入名称', command=self.set_device_name).grid(
-            row=6, column=0, columnspan=2, sticky=tk.EW, pady=(6, 0))
+            row=4, column=1, sticky=tk.W, pady=3)
         ttk.Label(cfg, text='GBK 编码，≤32 字节（约 16 汉字）').grid(
-            row=7, column=0, columnspan=2, sticky=tk.W)
+            row=5, column=0, columnspan=2, sticky=tk.W)
+        ttk.Button(cfg, text='保存配置', command=self.save_config).grid(
+            row=6, column=0, columnspan=2, sticky=tk.EW, pady=(6, 0))
         cfg.columnconfigure(1, weight=1)
 
         # 预留区（不填充内容）
@@ -313,7 +312,7 @@ class App:
         mac = self.tree.item(sel[0], 'values')[2]
         self._show_detail(mac)
 
-    def set_device_ip(self):
+    def save_config(self):
         mac = self.selected_mac
         if not mac:
             self.status.set('请先在列表中选择一台设备')
@@ -330,25 +329,33 @@ class App:
             ip = parse(self.new_ip.get(), d['ip'])
             sn = parse(self.new_sn.get(), d.get('sn', '255.255.255.0'))
             gw = parse(self.new_gw.get(), d.get('gw', '0.0.0.0'))
+            name = self.new_name.get().encode('gbk')
+        except UnicodeEncodeError:
+            self.status.set('设备名称含 GBK 无法编码的字符')
+            return
         except (ValueError, OSError):
             self.status.set('IP / 掩码 / 网关格式无效，示例 192.168.97.139')
             return
+        if not name or len(name) > NAME_MAX:
+            self.status.set(f'设备名称需为 1..{NAME_MAX} 字节（GBK，约 16 汉字）')
+            return
 
-        payload = bytes([1 if is_dhcp else 0]) + ip + sn + gw
+        payload = bytes([1 if is_dhcp else 0]) + ip + sn + gw + name
         self.session = (self.session + 1) & 0xFFFFFFFF
         self.seq = (self.seq + 1) & 0xFFFF
-        frame = build_frame(MSG_SET, self.session, target, HOST_MAC, self.seq, payload)
+        frame = build_frame(MSG_SET_ALL, self.session, target,
+                            HOST_MAC, self.seq, payload)
         try:
             # 广播下发：改 IP / 掩码 / 切 DHCP 后旧地址可能失效，单播会发不到设备；
             # target MAC 保证只有目标设备应用。
             self.sock.sendto(frame, (BROADCAST_IP, DEFAULT_PORT))
         except OSError as exc:
-            self.status.set(f'SET 发送失败：{exc}')
+            self.status.set(f'保存配置发送失败：{exc}')
             return
+        name_text = self.new_name.get()
         self.pending_set = (self.session, mac)
-        self.pending_params = ('net', ip, sn, gw, is_dhcp)
-        mode_text = self.ip_mode.get()
-        self.status.set(f'已请求 {mac} 切到 {mode_text} → {socket.inet_ntoa(ip)}，等待 ACK…')
+        self.pending_params = ('all', ip, sn, gw, is_dhcp, name_text)
+        self.status.set(f'已请求 {mac} 保存配置：{socket.inet_ntoa(ip)} / {name_text}，等待 ACK…')
 
     def _limit_name(self, *_args):
         """按 GBK 字节数实时截断，保证不超过固件 name[32]。"""
@@ -358,35 +365,6 @@ class App:
             status = getattr(self, 'status', None)
             if status is not None:
                 status.set(f'设备名称已截断至 {NAME_MAX} 字节（约 16 汉字）')
-
-    def set_device_name(self):
-        mac = self.selected_mac
-        if not mac:
-            self.status.set('请先在列表中选择一台设备')
-            return
-        text = self.new_name.get()
-        try:
-            raw = text.encode('gbk')
-        except UnicodeEncodeError:
-            self.status.set('名称含 GBK 无法编码的字符')
-            return
-        if not raw or len(raw) > NAME_MAX:
-            self.status.set(f'设备名称需为 1..{NAME_MAX} 字节（GBK，约 16 汉字）')
-            return
-
-        target = bytes.fromhex(mac.replace(':', ''))
-        self.session = (self.session + 1) & 0xFFFFFFFF
-        self.seq = (self.seq + 1) & 0xFFFF
-        frame = build_frame(MSG_SET_NAME, self.session, target,
-                            HOST_MAC, self.seq, raw)
-        try:
-            self.sock.sendto(frame, (BROADCAST_IP, DEFAULT_PORT))
-        except OSError as exc:
-            self.status.set(f'名称写入失败：{exc}')
-            return
-        self.pending_set = (self.session, mac)
-        self.pending_params = ('name', text)
-        self.status.set(f'已请求 {mac} 改名 → {text}，等待 ACK…')
 
     def _on_reply(self, frame):
         payload = frame['payload']
@@ -430,16 +408,13 @@ class App:
 
         d = self.devices.get(mac)
         if d is not None and self.pending_params is not None:
-            params = self.pending_params
-            if params[0] == 'name':
-                d['name'] = params[1]
-            else:
-                _, ip, sn, gw, is_dhcp = params
-                d['ip'] = socket.inet_ntoa(ip)
-                d['sn'] = socket.inet_ntoa(sn)
-                d['gw'] = socket.inet_ntoa(gw)
-                d['dhcp'] = DHCP_TEXT[1 if is_dhcp else 0]
-                d['status'] = 'DHCP 获取中' if is_dhcp else '正常'
+            _, ip, sn, gw, is_dhcp, name_text = self.pending_params
+            d['name'] = name_text
+            d['ip'] = socket.inet_ntoa(ip)
+            d['sn'] = socket.inet_ntoa(sn)
+            d['gw'] = socket.inet_ntoa(gw)
+            d['dhcp'] = DHCP_TEXT[1 if is_dhcp else 0]
+            d['status'] = 'DHCP 获取中' if is_dhcp else '正常'
             self._render()
             self._show_detail(mac)
         self.pending_set = None

@@ -429,6 +429,11 @@
               <FileType>1</FileType>
               <FilePath>../Core/Src/discovery.c</FilePath>
             </File>
+            <File>
+              <FileName>devcfg.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Core/Src/devcfg.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>

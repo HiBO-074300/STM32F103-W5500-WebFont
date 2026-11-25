@@ -746,6 +746,170 @@
 - 遗留风险 / 待办：本地提交与远端推送是否同时完成，以本轮实际执行结果为准；未做归档后重新编译验证（无 Keil 环境）。
 - 关联记录：28、47
 
+### [49] 固件新增 SET_ALL 合并配置消息
+- 时间：2026-11-25（本轮对话，精确时分未记录，待确认）
+- 类型：功能新增
+- 触发来源：用户需求「现在把python上位机的修改设置的配置改成一个保存配置的选项。」
+- 问题现象 / 需求描述：上位机原有「写入配置」与「写入名称」两个按钮，分两帧下发、两次 ACK；用户希望合并为一个「保存配置」选项。
+- 根本原因：协议缺少一次写入全部参数的消息类型，只能分两条命令完成。
+- 改动位置：`Core/Src/discovery.c`（文件头协议注释、消息类型/长度宏、固件版本、`discovery_parse()`、`discovery_apply_all()`、`discovery_poll()`）
+- 改动内容：
+  - 新增 `MSG_SET_ALL=6u`，payload 格式 `dhcp[1] ip[4] sn[4] gw[4] name[1..32]`，长度范围 `DISC_SET_ALL_MIN=14` 至 `DISC_SET_ALL_MAX=45`。
+  - `discovery_parse()` 接受新类型、校验长度范围，`target` 与 SET/SET_NAME 一样必须精确匹配本机 MAC。
+  - 新增 `discovery_apply_all()`：解析模式/IP/掩码/网关交给 `netcfg_apply()`，余下字节交给 `discovery_apply_name()`，一次完成全部配置。
+  - `discovery_poll()` 增加分支：广播回一个 ACK 后调用 `discovery_apply_all()` 并触发 LED 常亮；原 SET/SET_NAME/旧格式仍保留兼容。
+  - 固件版本 `0x0103` → `0x0104`（协议版本仍为 v2）。
+- 影响范围：固件发现协议新增消息类型；名称仍只在 RAM；REPLY 长度与 v2 CRC16 校验不变；旧上位机的 SET/SET_NAME 命令仍可用。
+- 验证方式：`gcc -fsyntax-only -DSTM32F103xB` 退出码 0；未做实板联调。
+- 遗留风险 / 待办：未实板验证单帧写入与 ACK；名称未持久化。
+- 关联记录：45、46、50
+
+### [50] 上位机合并为单一「保存配置」按钮
+- 时间：2026-11-25（本轮对话，精确时分未记录，待确认）
+- 类型：重构优化
+- 触发来源：用户需求「现在把python上位机的修改设置的配置改成一个保存配置的选项。」
+- 问题现象 / 需求描述：参数配置区有两个按钮「写入配置」「写入名称」，需要点两次、等两次 ACK，操作分散。
+- 根本原因：旧协议把网络参数与设备名分成两条命令，UI 也随之拆成两个按钮。
+- 改动位置：`find_dev/host/device_finder.py`（docstring、消息常量、`_build_ui()`、`save_config()`、`_on_ack()`）
+- 改动内容：
+  - 新增 `MSG_SET_ALL=6` 与协议说明；删除已无引用的 `MSG_SET`、`MSG_SET_NAME` 常量（固件仍兼容旧格式，docstring 保留说明）。
+  - `_build_ui()`：删除「写入配置」「写入名称」两个按钮，合并为一个「保存配置」按钮；名称输入框上移到第 5 行，提示保留。
+  - 删除 `set_device_ip()` 与 `set_device_name()`，新增 `save_config()`：一次解析 IP/掩码/网关与 GBK 名称，校验后组装 `dhcp+ip+sn+gw+name` 单帧广播，记录 `pending_params=('all', ip, sn, gw, is_dhcp, name_text)`。
+  - `_limit_name()` 保持不变，继续按 GBK 字节实时截断到 32B。
+  - `_on_ack()` 简化为单一 `all` 分支：ACK 成功后一次性更新名称/IP/掩码/网关/IP 模式/状态并回填输入框。
+- 影响范围：上位机 UI 与写入流程；只发 SET_ALL 一帧、只等一个 ACK；自动发现、网卡选择、列表常驻、v2 CRC16 均不变。
+- 验证方式：`python -m py_compile` 退出码 0；自测验证中文/16 汉字/ASCII 名称的 SET_ALL 帧往返与 14..45B 边界、旧方法已删除、新方法存在，输出 `SETALL_OK min=14B max=45B`；临时脚本已清理。
+- 遗留风险 / 待办：未启动 GUI 验证交互（无显示环境）；未做实板联调；固件与上位机需同步更新。
+- 关联记录：45、46、49
+
+### [51] 新增设备配置持久化模块 devcfg（Flash 最后一页 + UID 派生唯一 MAC）
+- 时间：2026-11-25（本轮对话，精确时分未记录，待确认）
+- 类型：功能新增
+- 触发来源：用户需求原文「现在把保存的信息，保存到单片机的flash中的最后一个扇区，我使用的是103C8。单片机上电的时候检查flash有没有被写入内容，没有被写入内容就直接使用默认的配置，现在的程序里面没有对于查找来说是不是没有办法查找多个设备的信息，并且我发现怎么w5500的mac地址怎么都是一样的。」
+- 问题现象 / 需求描述：原 IP/掩码/网关/DHCP/设备名仅存 RAM，掉电丢失；所有 W5500 使用编译期固定 MAC `02:08:DC:11:22:38`，上位机 `self.devices` 以 `src` MAC 为字典 key，多设备互相覆盖，广播下发配置时所有设备 target 均匹配导致误配置。
+- 根本原因：无 Flash 持久化模块；MAC 为编译期常量，不随芯片变化，无法区分多台设备。
+- 改动位置：`Core/Inc/devcfg.h`（新建）、`Core/Src/devcfg.c`（新建）、`Core/Src/main.c`、`Core/Src/w5500_port.c`、`Core/Src/netcfg.c`、`Core/Src/discovery.c`
+- 改动内容：
+  - 新建 `devcfg_t`（magic/version/mode/ip/sn/gw/dns/mac/name/crc）及 `devcfg_init/get/save/set_net/set_name`；`devcfg_init()` 读 `0x0800FC00`（C8 最后一页，1KB），magic+CRC 有效则加载，否则用默认配置。
+  - 默认 MAC 前 3 字节 `02:08:DC`（本地管理单播 OUI），后 3 字节取 UID（`0x1FFFF7E8` 第 3 个字）低 24 位，保证每片唯一。
+  - `main.c` 在 `w5500_port_init()` 前调用 `devcfg_init()`；`w5500_port.c` 由 `devcfg_get()` 取 MAC/IP/SN/GW/DNS/mode 写 W5500；`netcfg_init()` 从 devcfg 取网络参数；`discovery_init()` 从 devcfg 取 MAC 与名称。
+- 影响范围：启动流程、W5500 初始化、网络参数来源、发现协议的 `src`/`target` MAC；占用 Flash 最后一页存放配置。
+- 验证方式：`gcc -fsyntax-only -DSTM32F103xB` 对 5 个 C 文件通过（仅 CMSIS 既有指针警告）；UID 派生逻辑人工核对；未上板验证 Flash 擦写与多设备识别。
+- 遗留风险 / 待办：若固件超过 63KB 会与最后一页冲突，需在 Keil 构建后确认映射大小；未上板验证擦写寿命与多设备列表区分。
+- 关联记录：52、53、54
+
+### [52] 修复 devcfg CRC 覆盖范围缺陷
+- 时间：2026-11-25（本轮对话，精确时分未记录，待确认）
+- 类型：缺陷修复
+- 触发来源：记录 51 实现后的自检发现
+- 问题现象 / 需求描述：原按 `(uint16_t)(sizeof(devcfg_t) - 2u)` 计算 CRC。实测 `sizeof(devcfg_t)=64`、`offsetof(devcfg_t, crc)=60`、`crc` 字段在偏移 60..61、末尾 2 字节补齐；范围 62 会把 `crc` 字段本身计入。写入时 `crc` 尚未赋值（按 0 计算），读取时 `crc` 为已存值，两者必然不等，校验永远失败、每次上电退回默认配置，Flash 持久化形同虚设。
+- 根本原因：用 `sizeof - 2` 推断 CRC 覆盖范围，未考虑结构体对齐补齐与 `crc` 字段本身参与计算。
+- 改动位置：`Core/Src/devcfg.c`（宏定义区、`devcfg_init()`、`devcfg_save()`）
+- 改动内容：
+  - 修改前：`devcfg_crc16((const uint8_t *)flash, (uint16_t)(sizeof(devcfg_t) - 2u))`（写入侧同）。
+  - 修改后：新增 `#include <stddef.h>` 与 `#define DEVCFG_CRC_LEN offsetof(devcfg_t, crc)`；两处 CRC 计算长度统一改为 `(uint16_t)DEVCFG_CRC_LEN`（=60）。
+- 影响范围：仅 Flash 读写校验逻辑；不改变 Flash 布局与结构定义；旧设备最后一页 magic/CRC 均为 0xFF，无兼容问题。
+- 验证方式：临时 C 程序实测 `sizeof=64 offsetof_crc=60 write_words=32`，写入 CRC=`1A80`、读取 CRC=`1A80` 一致，并确认旧范围 62 确实包含 `crc` 字段；`gcc -fsyntax-only` 通过；临时文件已删除。
+- 遗留风险 / 待办：无
+- 关联记录：51
+
+### [53] 配置下发成功后写入 Flash 并同步持久化缓存
+- 时间：2026-11-25（本轮对话，精确时分未记录，待确认）
+- 类型：功能新增
+- 触发来源：同记录 51（「保存的信息」须真正落盘）
+- 问题现象 / 需求描述：仅有 devcfg 模块不足以持久化——若 `netcfg_apply()`/`discovery_apply_name()` 不回写缓存，或 `discovery_poll()` 应用配置后不调用 `devcfg_save()`，Flash 中仍是旧值，掉电后配置无法恢复；DHCP 报文仍用编译期固定 MAC，多设备 DHCP 客户端 ID 相同。
+- 根本原因：持久化模块与运行时配置路径未接线。
+- 改动位置：`Core/Src/netcfg.c`（`s_mac`、`netcfg_init()`、`netcfg_apply()`）、`Core/Src/discovery.c`（文件头注释、版本宏、`discovery_apply_name()`、`discovery_poll()` 三分支）
+- 改动内容：
+  - `netcfg_apply()` 参数校验后调用 `devcfg_set_net(mode, ip, sn, gw)`；`netcfg_init()` 从 devcfg 载入 `s_mac`（原为 `const NET_MAC_ADDR`）供 DHCP 报文 CHADDR/client ID 使用。
+  - `discovery_apply_name()` 调用 `devcfg_set_name()`；`MSG_SET`/`MSG_SET_NAME`/`MSG_SET_ALL` 三分支 apply 成功后各加 `(void)devcfg_save()`。
+  - 固件版本 `0x0104` → `0x0105`；文件头补充持久化与 UID MAC 说明。
+- 影响范围：三种配置下发各增加一次整页擦写（数十 ms 阻塞）；DHCP 报文 MAC 改为唯一值；REPLY 回报的固件版本变化。
+- 验证方式：`gcc -fsyntax-only -DSTM32F103xB` 对 5 个 C 文件通过（仅 CMSIS 既有指针警告）；未上板验证擦写时序与 DHCP 交互。
+- 遗留风险 / 待办：Flash 擦写期间关中断、阻塞主循环，配置下发瞬间可能丢包；未验证频繁下发的 Flash 寿命；未做实板联调。
+- 关联记录：51、52、54
+
+### [54] Keil 工程加入 devcfg.c 并显式包含 flash_ex 头文件
+- 时间：2026-11-25（本轮对话，精确时分未记录，待确认）
+- 类型：配置调整
+- 触发来源：新增 `devcfg.c` 需参与编译
+- 问题现象 / 需求描述：`devcfg.c` 未列入 `.uvprojx` 不会被编译，`devcfg_*` 符号链接失败；`stm32f1xx_hal_conf.h` 仅包含 `stm32f1xx_hal_flash.h`，未包含 `_ex`，`HAL_FLASHEx_Erase`/`FLASH_EraseInitTypeDef` 不可见。
+- 根本原因：Keil 工程需显式列出源文件；HAL 配置文件未按模块自动包含 `stm32f1xx_hal_flash_ex.h`。
+- 改动位置：`MDK-ARM/NET_test.uvprojx`（`Application/User/Core` 分组）、`Core/Src/devcfg.c`（头文件包含区）
+- 改动内容：
+  - `NET_test.uvprojx` 在 `discovery.c` 条目后新增 `devcfg.c`（`../Core/Src/devcfg.c`）。
+  - `devcfg.c` 增加 `#include "stm32f1xx_hal_flash_ex.h"`；`stm32f1xx_hal_flash_ex.c` 原已在 Drivers 分组中，无需新增。
+- 影响范围：Keil 编译输入；不改变运行逻辑。
+- 验证方式：`gcc -fsyntax-only` 通过（`_ex` 头可见）；未在 Keil 中实际构建（本机无 Keil 环境）。
+- 遗留风险 / 待办：未做 Keil 全量编译与烧录验证。
+- 关联记录：51、52
+
+### [55] 交换 socket 分配并新增统一分配头文件
+- 时间：2026-11-25（本轮对话，精确时分未记录，待确认）
+- 类型：重构优化
+- 触发来源：用户原文「我需要把这个网络发现的功能移动到第一个socket中，将网页的功能移动到第二个功能中」「在工程的移植方面也要简单和可靠」
+- 问题现象 / 需求描述：原 HTTP= socket0、发现= socket1、DHCP= socket2，编号硬编码在三个模块中；用户要求发现改到 socket0、网页改到 socket1，并让移植时可一处调整。
+- 根本原因：socket 编号以字面量散落在 `discovery.c`/`http_server.c`/`netcfg.c`，调整需改多处且易漏。
+- 改动位置：`Core/Inc/net_socket.h`（新建）、`Core/Src/discovery.c`、`Core/Src/http_server.c`、`Core/Src/netcfg.c`、`Core/Inc/discovery.h`
+- 改动内容：
+  - 新建 `net_socket.h`：`NET_SOCK_DISCOVERY=0`、`NET_SOCK_HTTP=1`、`NET_SOCK_DHCP=2`，注明 socket3~7 预留。
+  - 三模块分别由 `DISCOVERY_SOCKET`/`HTTP_SOCKET`/`DHCP_SOCKET` 宏引用统一定义，不再写字面量；DHCP 仍为 2，无冲突。
+  - `discovery.h`/`discovery.c` 文件头注释由 socket1 改为 socket0。
+- 影响范围：三个网络模块的 socket 绑定；HTTP 与发现的逻辑不变；`net_socket.h` 位于 `Core/Inc`（已在 Keil IncludePath），无需改 `.uvprojx`。
+- 验证方式：`gcc -fsyntax-only -DSTM32F103xB` 对 6 个 C 文件退出码 0；全文搜索确认无遗留字面量 socket 定义；未上板。
+- 遗留风险 / 待办：Keil 全量构建与实机 socket 绑定未验证。
+- 关联记录：56、57
+
+### [56] 重构发现模块结构：分层 + 消息注册表 + 统一回复
+- 时间：2026-11-25（本轮对话，精确时分未记录，待确认）
+- 类型：重构优化
+- 触发来源：用户原文「检查第一个功能，要优化一下结构，这个功能做好协议的完整和扩展，后续可能需要补充其他的功能，尤其参数方面的问题，还有回复机制的问题」
+- 问题现象 / 需求描述：`discovery.c` 为单文件过程式代码：消息类型判断散落在 `discovery_parse` 与 `discovery_poll` 两处；REPLY/ACK 各自重复拼 26B 帧头与校验；SET/SET_ALL 各自解析载荷；新增消息需同时改解析与轮询，扩展困难。
+- 根本原因：缺少分层与统一扩展点，帧构造/参数解析/回复发送逻辑分散。
+- 改动位置：`Core/Src/discovery.c`（整体重写，协议行为严格保持）、`Core/Inc/discovery.h`（接口文档更新）
+- 改动内容：
+  - 新增 `discovery_request_t` 结构，解析结果以结构传递，处理函数不再依赖缓冲区偏移。
+  - [参数层] 新增 `discovery_params_t` 与 `discovery_params_parse_net/parse_all/apply`，SET/SET_ALL 载荷统一解析为结构、统一应用并一次落盘。
+  - [帧层] 新增 `discovery_frame_init/finalize/send`，REPLY/ACK 共用帧头构造、校验填充与广播发送，消除重复。
+  - [处理层] `discovery_on_discover/set/set_name/set_all` 四个处理函数；ACK 构造收敛到 `discovery_send_ack`，保持「先 ACK 后应用」语义。
+  - [注册表] 新增 `s_msg_table`（类型/长度范围/目标匹配规则/处理函数），`discovery_parse` 按表校验长度与目标、`discovery_poll` 按表分派；新增消息只需加一行。
+  - 固件版本 `0x0105` → `0x0106`。
+- 影响范围：仅发现模块内部组织；对外接口 `discovery_init/poll` 不变；协议帧格式、v1/v2 校验、广播回复、Flash 持久化行为与重构前一致。
+- 验证方式：`gcc -fsyntax-only` 退出码 0；协议回归自测：复现新帧构造后由上位机 `parse_frame()` 解析，REPLY(79B)/ACK v2(29B)/ACK v1(29B)/SET_ALL(45B) 全部通过，篡改校验被拒绝，输出 `RESULT OK`；未上板。
+- 遗留风险 / 待办：未做 Keil 全量编译与实板联调；新增消息时仍需同步上位机协议常量。
+- 关联记录：55、57
+
+### [57] 提升发现模块可移植性：LED 可裁剪与遗留宏清理
+- 时间：2026-11-25（本轮对话，精确时分未记录，待确认）
+- 类型：重构优化
+- 触发来源：同记录 55（「工程移植方面也要简单和可靠」）
+- 问题现象 / 需求描述：发现模块的 LED 诊断直接绑定 `LED_GPIO_Port/LED_Pin`，移植到无该 LED 的工程需删代码；`w5500_port.h` 残留已无引用的 `NET_MAC_ADDR`（编译期固定 MAC），易被误用导致多设备 MAC 相同。
+- 根本原因：诊断功能与协议逻辑耦合、引脚硬编码；历史遗留宏未随 UID MAC 方案清理。
+- 改动位置：`Core/Src/discovery.c`（诊断层）、`Core/Inc/w5500_port.h`
+- 改动内容：
+  - 新增 `DISCOVERY_LED_ENABLE` 编译开关（默认 1）；设为 0 时整个 LED 状态机不参与编译，引脚宏 `DISCOVERY_LED_PORT/PIN` 可覆盖，不改动协议处理代码。
+  - 删除 `w5500_port.h` 中无引用的 `NET_MAC_ADDR`，并把默认参数注释改为「仅在 devcfg 校验失败时使用，MAC 由 UID 派生」。
+- 影响范围：发现模块 LED 行为默认不变（开关=1）；其它模块无感知；`NET_MAC_ADDR` 已全库确认无引用后才删除。
+- 验证方式：全文搜索 `NET_MAC_ADDR` 0 处残留；`gcc -fsyntax-only` 退出码 0（默认开关）。
+- 遗留风险 / 待办：`DISCOVERY_LED_ENABLE=0` 分支未单独做语法验证；未上板。
+- 关联记录：55、56
+
+### [58] 归档当前进度到 Git，并补充 Python 缓存忽略规则
+- 时间：2026-11-25（本轮对话，精确时分未记录，待确认）
+- 类型：配置调整
+- 触发来源：用户「将当前的进度提交一次。」
+- 问题现象 / 需求描述：记录 49–57 的固件与上位机改动自提交 `74136a1`（记录 48 归档）后一直未纳入版本控制；工作区有 10 个已跟踪文件修改、3 个新增源文件（`devcfg.h`/`net_socket.h`/`devcfg.c`）及未跟踪的 `host/__pycache__/` 编译缓存。
+- 根本原因：上次归档停留在 `74136a1`，此后 Flash 持久化、协议 v2、GBK 名称、SET_ALL、socket 交换与发现模块重构等改动未提交；`.gitignore` 缺少 Python 缓存规则（记录 29 遗留）。
+- 改动位置：`.gitignore`（根目录）、`Core/WORKLOG.md`（本条记录及两张汇总表）；Git 暂存区与提交历史
+- 改动内容：
+  - `.gitignore` 新增 `__pycache__/` 与 `*.pyc` 忽略规则，避免 `find_dev/host/__pycache__/device_finder.cpython-311.pyc` 入库（记录 29 遗留待办）。
+  - `git add -A` 纳入记录 49–57 全部改动；核对暂存区不含 Python 缓存文件。
+  - 执行 `git commit` 生成本地提交（提交号以实际执行结果为准，不在日志中预先写死）。
+- 影响范围：仅 Git 历史、远端与 `.gitignore` 规则；不改变任何源码行为；Python 缓存文件不再被版本控制跟踪。
+- 验证方式：提交后执行 `git status --short` 确认工作区干净、`git log -1` 确认提交号、`git rev-parse HEAD` 与 `origin/master` 对比确认同步状态。
+- 遗留风险 / 待办：是否推送远端以本轮实际执行结果为准；未做归档后 Keil 全量编译验证（本机无 Keil 环境）；物理删除 `host/__pycache__/` 因工具边界（工作区为 `Core` 目录）未执行，但已被忽略规则排除，不影响提交。
+- 关联记录：48、57
+
 ---
 
 ## 变更汇总表
@@ -800,6 +964,16 @@
 | 46 | 功能新增 | 上位机增加设备名称编辑与 GBK 限长 | `find_dev/host/device_finder.py` | 已完成 |
 | 47 | 重构优化 | 删除上位机重复的设备详情区 | `find_dev/host/device_finder.py` | 已完成 |
 | 48 | 配置调整 | 归档 find_dev 开发进度（记录 29-47） | `Core/WORKLOG.md`、Git 提交历史 | 已完成 |
+| 49 | 功能新增 | 固件新增 SET_ALL 合并配置消息 | `Core/Src/discovery.c` | 已完成 |
+| 50 | 重构优化 | 上位机合并为单一「保存配置」按钮 | `find_dev/host/device_finder.py` | 已完成 |
+| 51 | 功能新增 | 新增 devcfg 配置持久化模块（Flash 最后一页 + UID 唯一 MAC） | `Core/Inc/devcfg.h`, `Core/Src/devcfg.c`, `main.c`, `w5500_port.c`, `netcfg.c`, `discovery.c` | 已完成 |
+| 52 | 缺陷修复 | 修复 devcfg CRC 覆盖范围缺陷（sizeof-2 → offsetof） | `Core/Src/devcfg.c` | 已完成 |
+| 53 | 功能新增 | 配置下发成功后写 Flash 并同步持久化缓存 | `Core/Src/netcfg.c`, `Core/Src/discovery.c` | 已完成 |
+| 54 | 配置调整 | Keil 工程加入 devcfg.c 并显式包含 flash_ex 头文件 | `MDK-ARM/NET_test.uvprojx`, `Core/Src/devcfg.c` | 已完成 |
+| 55 | 重构优化 | 交换 socket 分配并新增统一分配头文件 | `Core/Inc/net_socket.h`, `discovery.c`, `http_server.c`, `netcfg.c` | 已完成 |
+| 56 | 重构优化 | 发现模块分层重构：参数结构 + 帧层 + 消息注册表 | `Core/Src/discovery.c`, `Core/Inc/discovery.h` | 已完成 |
+| 57 | 重构优化 | 提升可移植性：LED 可裁剪与遗留 MAC 宏清理 | `Core/Src/discovery.c`, `Core/Inc/w5500_port.h` | 已完成 |
+| 58 | 配置调整 | 归档当前进度到 Git 并补充 Python 缓存忽略规则 | `.gitignore`, `Core/WORKLOG.md`, Git 提交历史 | 已完成 |
 
 ## 当前累计改动清单
 
@@ -873,3 +1047,23 @@
 | 47 | 重构优化 | 删除上位机重复的设备详情区 | `find_dev/host/device_finder.py` | 已完成 |
 
 | 48 | 配置调整 | 归档 find_dev 开发进度（记录 29-47） | `Core/WORKLOG.md`、Git 提交历史 | 已完成 |
+
+| 49 | 功能新增 | 固件新增 SET_ALL 合并配置消息 | `Core/Src/discovery.c` | 已完成 |
+
+| 50 | 重构优化 | 上位机合并为单一「保存配置」按钮 | `find_dev/host/device_finder.py` | 已完成 |
+
+| 51 | 功能新增 | 新增 devcfg 配置持久化模块（Flash 最后一页 + UID 唯一 MAC） | `Core/Inc/devcfg.h`, `Core/Src/devcfg.c`, `main.c`, `w5500_port.c`, `netcfg.c`, `discovery.c` | 已完成 |
+
+| 52 | 缺陷修复 | 修复 devcfg CRC 覆盖范围缺陷（sizeof-2 → offsetof） | `Core/Src/devcfg.c` | 已完成 |
+
+| 53 | 功能新增 | 配置下发成功后写 Flash 并同步持久化缓存 | `Core/Src/netcfg.c`, `Core/Src/discovery.c` | 已完成 |
+
+| 54 | 配置调整 | Keil 工程加入 devcfg.c 并显式包含 flash_ex 头文件 | `MDK-ARM/NET_test.uvprojx`, `Core/Src/devcfg.c` | 已完成 |
+
+| 55 | 重构优化 | 交换 socket 分配并新增统一分配头文件 | `Core/Inc/net_socket.h`, `discovery.c`, `http_server.c`, `netcfg.c` | 已完成 |
+
+| 56 | 重构优化 | 发现模块分层重构：参数结构 + 帧层 + 消息注册表 | `Core/Src/discovery.c`, `Core/Inc/discovery.h` | 已完成 |
+
+| 57 | 重构优化 | 提升可移植性：LED 可裁剪与遗留 MAC 宏清理 | `Core/Src/discovery.c`, `Core/Inc/w5500_port.h` | 已完成 |
+
+| 58 | 配置调整 | 归档当前进度到 Git 并补充 Python 缓存忽略规则 | `.gitignore`, `Core/WORKLOG.md`, Git 提交历史 | 已完成 |
