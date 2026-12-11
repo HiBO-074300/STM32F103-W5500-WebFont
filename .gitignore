@@ -47,3 +47,7 @@ desktop.ini
 # ---- Python 上位机缓存 ----
 __pycache__/
 *.pyc
+
+# ---- PyInstaller 打包中间产物（仅提交最终 dist/*.exe）----
+find_dev/host/build/
+
