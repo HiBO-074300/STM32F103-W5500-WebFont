@@ -923,6 +923,576 @@
 - 遗留风险 / 待办：文档中列出 5 项待确认事项（业务通道默认数量、misc 内容、配置通道协议、缓冲大小、冗余修复策略）；设计尚未编码实现。
 - 关联记录：55、56、57、58
 
+### [60] 备份第四层设计草案与 Keil 工程状态到 Git
+- 时间：2026-12-04（本轮对话，精确时分未记录，待确认）
+- 类型：配置调整
+- 触发来源：用户「现在备份现有的版本，然后开始实现第四层的代码框架」
+- 问题现象 / 需求描述：记录 59 的设计文档与 Keil 工程状态（编译器版本记录、界面布局）尚未纳入版本控制，实施第四层编码前需要先备份，便于回退。
+- 根本原因：上次提交 `4b3def5` 之后新增了设计文档与 Keil 保存改动。
+- 改动位置：Git 提交历史；涉及 `Core/WORKLOG.md`、`Core/docs/net_channel_design.md`、`MDK-ARM/NET_test.uvprojx`、`NET_test.uvoptx`、`NET_test.uvguix.HiBO`
+- 改动内容：`git add -A` 后 `git commit`，生成提交 `6b8e42f`（5 文件，479 增 / 94 删）；提交前核对 Keil 改动均为 IDE 正常保存，无意外变更。
+- 影响范围：仅 Git 历史；不改变源码行为。
+- 验证方式：`git log -1` 确认提交号 `6b8e42f`；`git status --short` 为空。
+- 遗留风险 / 待办：未推送远端。
+- 关联记录：59
+
+### [61] 实现第四层网络通道管理代码框架（netch）
+- 时间：2026-12-04（本轮对话，精确时分未记录，待确认）
+- 类型：功能新增
+- 触发来源：用户「开始实现第四层的代码框架，注意代码的优化，结构框架更加的简洁」；设计依据 `Core/docs/net_channel_design.md`
+- 问题现象 / 需求描述：第四层此前只有设计文档，无代码；需要一个结构简洁、接口清晰的框架，支撑缓冲区式 I/O、socket 复用与冗余切换，且暂不改动现有业务模块。
+- 根本原因：设计尚未落地为代码；业务模块仍直接调用 ioLibrary 的 socket API。
+- 改动位置：`Core/Inc/netch.h`（新建，106 行）、`Core/Src/netch.c`（新建，354 行）、`MDK-ARM/NET_test.uvprojx`（加入 netch.c 编译条目）
+- 改动内容：
+  - `netch.h`：定义 8 个逻辑通道 ID、6 种服务类型、`netch_cfg_t`（proto/port/remote）、`netch_stat_t`（状态快照）及三组 API——生命周期（init/poll/open/close/switch/failover）、缓冲区 I/O（rx_ready/rx_count/rx_getc/rx_read；tx_free/tx_write/tx_flush/tx_done）、状态查询（stat）。
+  - `netch.c`：状态表 `s_ch[]` + 默认 socket 映射 `s_sock_map[]`；缓冲区式 I/O 直接使用 W5500 硬件缓冲（`wiz_recv_data`/`wiz_send_data`），只维护 `rx_remain`/`tx_pending`/`tx_sending`；读整包后才发 `Sn_CR_RECV`、发送必须 `Sn_CR_SEND`；冗余单向轮换（故障通道换到 sock7，原 socket 成为新冗余）；故障检测基于发送超时（5s）与 socket 状态异常。
+  - 自检中发现并修正：`netch_stat()` 初版用结构体强制转换返回快照（字段布局不同会返回错误数据），改为逐字段显式填充。
+  - `NET_test.uvprojx` 在 `devcfg.c` 后新增 `netch.c` 条目（`../Core/Src/netch.c`）。
+- 影响范围：新增独立模块，不影响现有 discovery/http/netcfg/devcfg 行为（它们尚未接入 netch）；占用 Keil 编译输入一个新源文件。
+- 验证方式：`gcc -fsyntax-only -DSTM32F103xB` 对 netch.c 及 5 个相关文件全部退出码 0；`read_lints` 无诊断；Keil 工程条目核对存在；未上板、未做 Keil 全量构建。
+- 遗留风险 / 待办：框架尚未接入业务模块（discovery/http/DHCP 仍用原 socket 调用）；配置持久化（通道表 + misc 存 Flash）与上位机配置命令未实现；`NETCH_TX_TIMEOUT_MS=5000` 为经验值待实机调校；UDP 多包场景下 `rx_remain` 按单块处理，需按实际协议细化。
+- 关联记录：59、60
+
+### [62] 新增两个通道的双向 UDP 透传
+- 时间：2026-12-08（本轮对话，精确时分未记录，待确认）
+- 类型：功能新增
+- 触发来源：用户「现在做两个通道，将两个通道做成透传，就是一个通道的收接另一个通道的发，一个通道的发接另一个通道的收」
+- 问题现象 / 需求描述：第四层框架（记录 61）只有通道 I/O，没有把两个通道的数据交叉转发的能力；用户需要一条通道的接收数据从另一条通道发出、反之亦然，实现双向透明转发。
+- 根本原因：netch 缺少透传对管理与交叉转发路径；且原接收逻辑未处理 UDP 8B 伪头，直接透传会把伪头当数据发出。
+- 改动位置：`Core/Inc/netch.h`、`Core/Src/netch.c`、`Core/Src/main.c`
+- 改动内容：
+  - `netch.h`：状态快照增加 `peer_ip[4]`/`peer_port`；新增 `netch_tx_set_peer()`、`netch_bridge_start()`、`netch_bridge_poll()`；集中定义透传通道与端口（`NETCH_BRIDGE_A=BIZ1/sock3` 50010、`NETCH_BRIDGE_B=BIZ2/sock4` 50011）。
+  - `netch.c`：
+    - 修正 UDP 接收：`netch_rx_ready()` 在 UDP 且 RSR≥8 时先读 8B 伪头，解析对端 IP/端口与真实数据长度存入通道状态，`rx_remain` 只计纯数据（避免伪头被当数据转发出去）；TCP 仍按 RSR 直读。
+    - `open_socket()`：UDP 配置了 `remote_ip` 时预设 `Sn_DIPR/DPORT`。
+    - 新增 `netch_tx_set_peer()`：运行时写 `Sn_DIPR/DPORT`，供透传把源对端设为目标通道发送目标。
+    - 新增 `netch_bridge_start/poll` 与 `bridge_forward()`：每周期每方向最多搬 `NETCH_BRIDGE_CHUNK=256B`，目标通道 `tx_sending` 时先推进 `SENDOK`，未发完则本周期跳过；转发前把源通道 peer 设为目标通道发送目标。
+  - `main.c`：引入 `netch.h`/`socket.h`；初始化 `netch`、以 UDP 打开 BIZ1(50010)/BIZ2(50011)、`netch_bridge_start()`；主循环增加 `netch_poll()` + `netch_bridge_poll()`。
+- 影响范围：新增 sock3/sock4 两个 UDP 通道（与发现 0/HTTP 1/DHCP 2 无冲突）；现有三个模块行为不变；MCU 增加 256B 中转缓冲（W5500 两 socket 间无法直接搬运，物理必需）。
+- 验证方式：`gcc -fsyntax-only -DSTM32F103xB` 对 `netch.c`/`main.c` 退出码 0；`read_lints` 无诊断；核对透传函数与 main 接线齐全；未上板联调。
+- 遗留风险 / 待办：UDP 大数据包（>256B）按周期分块转发，包边界与顺序需实机验证；两通道对端地址采用"源地址回传"策略，需确认符合实际拓扑；`netch_poll` 的故障检测与透传通道的交互未做实机验证；端口 50010/50011 为默认值待确认。
+- 关联记录：61
+
+### [63] 上位机新增通道配置文件与配置界面（补记）
+- 时间：2026-12-08 15:19（补记于本轮；界面与配置文件实现于上一轮对话，当时漏写日志）
+- 类型：功能新增
+- 触发来源：用户「上位机增加配置文件」→ 澄清「我说的配置文件，指的就是通道的配置模式，是TCP还是UDP，端口号，使能还是禁用，还有通道的选择」「是之前预留的配置选项」
+- 问题现象 / 需求描述：上位机原「其他配置（预留）」区域为空，第四层 NetCh 通道只在下位机框架中定义，上位机无法设置/保存通道选择、TCP/UDP 模式、端口、使能。预期：在预留区域提供 8 通道表格与编辑区，并持久化到本地 JSON 配置文件。
+- 根本原因：上位机此前未实现通道配置的本地存储与界面入口；经确认协议未扩展，本轮只需本地配置，不新增下发报文。
+- 改动位置：`host/device_finder.py`、`host/channels.json`
+- 改动内容：
+  - `device_finder.py`：
+    - 新增 `import json`、`import os`、`from tkinter import messagebox`。
+    - 新增常量 `CHANNEL_FILE`（脚本同目录 channels.json）、`CHANNEL_NAMES`（DISCOVER/SERVICE/BIZ0..BIZ4/SPARE）、`PROTO_TEXT`（UDP/TCP）。
+    - 新增 `load_channels()`：构造 8 条默认配置（0 DISCOVER UDP 50000 使能、1 SERVICE TCP 80 使能、3 BIZ1 UDP 50010 使能、4 BIZ2 UDP 50011 使能，其余禁用），再用 JSON 覆盖合法字段（proto∈UDP/TCP、port∈0..65535），文件缺失或格式错误时回退默认值。
+    - 新增 `save_channels(channels)`：写 JSON 到 `CHANNEL_FILE`，返回 `(bool, 消息)`。
+    - `__init__()` 增加 `self.channels = load_channels()`。
+    - `_build_ui()` 将「其他配置（预留）」替换为「通道配置（NetCh）」：Treeview 列 ID/通道/模式/端口/使能 + 模式 Combobox + 端口 Entry + 使能 Checkbutton + 应用按钮 + 保存通道配置到文件按钮。
+    - 新增 `_render_channels()`、`_on_channel_select()`、`_apply_channel()`（校验端口 0..65535）、`_save_channel_file()`；应用后状态栏提示「仅本地，未下发设备」。
+  - `channels.json`：新建，version=1，channels 含 8 条 id 0..7 的配置，默认端口与固件 `netch.h` 一致。
+- 影响范围：仅上位机本地配置界面与 JSON 文件；不改变现有 DISCOVER/SET 报文协议；不影响下位机行为。配置目前只在本地生效，未下发设备。
+- 验证方式：`python -m py_compile device_finder.py` 退出码 0；`channels.json` 经 `json.load` 校验含 8 条且 id 0..7；`load_channels()` 输出默认值正确；保存→加载往返测试（ch5 改为 TCP/9000/True）通过。
+- 遗留风险 / 待办：配置只保存本地 JSON，未通过协议下发设备；固件侧无通道配置命令，`netch` 仍用编译期默认端口 50010/50011，界面修改不会影响设备；静态检查 4 处 ERROR 由记录 64 修复。
+- 关联记录：61、62、64
+
+### [64] 修复上位机通道配置的静态类型检查错误
+- 时间：2026-12-08 15:19
+- 类型：缺陷修复
+- 触发来源：完成记录 63 后执行 `read_lints(["host/device_finder.py"])` 发现 4 个 ERROR
+- 问题现象 / 需求描述：basedpyright 报 4 处 ERROR——Line 176「无法访问 int 类的 startswith 属性」、Line 177「str | int 不能传给 set.add(str)」、Line 541「int | str | bool 不能传给 StringVar.set(str)」、Line 543「int | str | bool 不能传给 BooleanVar.set(bool)」。
+- 根本原因：
+  - `socket.getaddrinfo()` 返回的 sockaddr 首元素被推断为 `str | int`，直接调用 `.startswith()` 并加入 `set[str]` 时类型不匹配。
+  - `load_channels()` 返回 `list[dict[str, int | str | bool]]`，从 `self.channels[idx]` 取出的值为联合类型，直接传给 `StringVar.set()` / `BooleanVar.set()` 与形参类型不符。
+- 改动位置：`host/device_finder.py` 的 `list_local_ips()`（约 176 行）、`_on_channel_select()`（约 541/543 行）
+- 改动内容：
+  - `ip = info[4][0]` → `ip = str(info[4][0])`
+  - `self.ch_proto.set(c['proto'])` → `self.ch_proto.set(str(c['proto']))`
+  - `self.ch_enable.set(c['enable'])` → `self.ch_enable.set(bool(c['enable']))`
+  - `self.ch_port.set(str(c['port']))` 原已显式转换，保持不变。
+- 影响范围：仅类型收窄，运行时行为不变（IPv4 地址本就是 str、proto 本就是 str、enable 本就是 bool）；不影响报文协议与其他模块。
+- 验证方式：重新执行 `read_lints`，ERROR 由 4 降为 0（剩余 231 条均为 basedpyright 严格模式 warning，属原有代码缺少类型注解的风格问题）；`python -m py_compile device_finder.py` 退出码 0。
+- 遗留风险 / 待办：231 条 warning 不影响运行，未处理以避免大范围改动；配置下发设备的协议仍未实现。
+- 关联记录：63
+
+### [65] 重新规划通道与 socket：通道 1~6 对应 socket 1~6
+- 时间：2026-12-08 15:32
+- 类型：重构优化
+- 触发来源：用户「配置的选项其实只有 1-6 的通道，剩下的服务都是在最后的选项里面……发现服务和一个 DHCP 的服务中使用最后的 socket，这样前面的通道和 socket 就是一一对应的」；q-0「直接将所有的业务直接移动到最后的选项，配置的软件里面不用显示配置这个选项」；q-1「只保留 1~6 六个通道」
+- 问题现象 / 需求描述：原规划为 sock0 发现、sock1 复用(DHCP/HTTP)、sock2~6 业务、sock7 冗余，逻辑通道编号与 socket 编号不对齐（NETCH_BIZ0 映射 sock2）；且 netch 通道把服务也当作逻辑通道，上位机需显示 8 项。用户要求只有通道 1~6 可配置且与 socket 1~6 一一对应，服务移到末尾 socket 且不在配置界面显示。
+- 根本原因：通道枚举把服务通道（DISCOVER/SERVICE/SPARE）与业务通道混编，socket 映射未与通道号对齐。
+- 改动位置：`Core/Inc/netch.h`、`Core/Src/netch.c`
+- 改动内容：
+  - `netch.h`：枚举由 8 项（DISCOVER/SERVICE/BIZ0~BIZ4/SPARE）改为 6 项 `NETCH_CH1~CH6`；`netch_svc_t` 精简为 `NETCH_SVC_NONE`/`NETCH_SVC_BIZ`；桥接宏改为 `NETCH_BRIDGE_A=NETCH_CH3`、`NETCH_BRIDGE_B=NETCH_CH4`（仍对应 sock3/sock4，端口 50010/50011 不变）；`netch_failover()` 说明改为"在当前 socket 上重启恢复"。
+  - `netch.c`：`s_sock_map` 由 `{0,1,2,3,4,5,6,7}` 改为 `{1,2,3,4,5,6}`；`netch_failover()` 删除 spare 轮换逻辑，改为 `close` + `reset_io` + `open_socket` 原 socket 恢复；`netch_poll()` 删除 `i == NETCH_SPARE` 跳过判断；文件头注释同步更新。
+- 影响范围：透传通道仍为 sock3/sock4，行为不变；`netch_open()` 调用方需用新枚举名（当前仅 main.c，已由桥接宏覆盖）；原 sock7 冗余能力取消，改为同 socket 重启恢复。
+- 验证方式：`gcc -fsyntax-only -DSTM32F103xB` 对 `netch.c` 退出码 0；全文搜索确认旧枚举 `NETCH_DISCOVER/SERVICE/BIZ*/SPARE` 零残留；`read_lints` 无 error。
+- 遗留风险 / 待办：同 socket 重启恢复期间该通道短暂不可用，与原 spare 轮换相比恢复方式变化，需实机验证；端口 50010/50011 仍为默认值待确认。
+- 关联记录：61、62、66、67
+
+### [66] sock7 服务复用：DHCP 优先、HTTP 避让
+- 时间：2026-12-08 15:32
+- 类型：功能新增
+- 触发来源：承接记录 65 的 socket 重规划，sock1/sock2 让给通道后 HTTP 与 DHCP 需共用末尾 socket
+- 问题现象 / 需求描述：原 HTTP 占 sock1、DHCP 占 sock2；通道 1~6 占用 socket 1~6 后两者须共享 sock7。但 `http_server_poll()` 与 `dhcp_poll()` 都会在 `SOCK_CLOSED` 时抢占 socket，若不做互斥会导致 DHCP 永远拿不到 socket 或 HTTP 无法启动。
+- 根本原因：两个服务模块各自独立抢占同一 socket，缺少占用状态共享与避让机制。
+- 改动位置：`Core/Inc/net_socket.h`、`Core/Inc/netcfg.h`、`Core/Src/netcfg.c`、`Core/Src/http_server.c`
+- 改动内容：
+  - `net_socket.h`：`NET_SOCK_HTTP`、`NET_SOCK_DHCP` 均由 1/2 改为 `7u`（服务复用位）；注释更新为"DHCP 启动时占用，完成后 HTTP 接管，不同时打开"。
+  - `netcfg.h`：新增 `uint8_t netcfg_dhcp_busy(void)` 声明。
+  - `netcfg.c`：`dhcp_start()` 开头若 sock7 非 `SOCK_CLOSED` 则先 `close` 并清 `g_dhcp_opened`（抢占复用位）；新增 `netcfg_dhcp_busy()`，在 DHCP 模式下且状态非 BOUND/FAILED 时返回 1。
+  - `http_server.c`：`http_server_poll()` 开头增加 `if (netcfg_dhcp_busy() != 0u) return;`，DHCP 进行中完全避让 sock7。
+- 影响范围：DHCP 模式下获取地址期间 HTTP 网页服务不可用，获取完成（BOUND/FAILED）后自动恢复；静态模式不受影响，HTTP 独占 sock7；发现服务 sock0 不受影响。
+- 验证方式：`gcc -fsyntax-only -DSTM32F103xB` 对 `netcfg.c`/`http_server.c` 退出码 0；`read_lints` 无 error。
+- 遗留风险 / 待办：运行中配置切到 DHCP 模式时 `dhcp_start()` 会强制关闭 HTTP 连接，正在访问的网页会中断；DHCP 租约续期逻辑未实现，后续若加入需再次核对复用位占用；未上板联调。
+- 关联记录：65
+
+### [67] 上位机通道配置改为 6 通道（CH1~CH6）
+- 时间：2026-12-08 15:32
+- 类型：重构优化
+- 触发来源：用户 q-1「只保留 1~6 六个通道，表格只显示 6 个可配置通道，服务项从表格移除」
+- 问题现象 / 需求描述：上位机配置表原有 8 行（DISCOVER/SERVICE/BIZ0..BIZ4/SPARE），其中服务项不应作为可配置通道出现；与固件新的 6 通道规划不一致。
+- 根本原因：上位机通道常量与配置文件按旧 8 通道枚举生成。
+- 改动位置：`host/device_finder.py`、`host/channels.json`
+- 改动内容：
+  - `device_finder.py`：`CHANNEL_NAMES` 由 8 项改为 `('CH1','CH2','CH3','CH4','CH5','CH6')`；`load_channels()` 默认 6 条、id 从 1 开始，默认仅通道 3/4 使能为 UDP 50010/50011，JSON 读取时 `idx = int(item['id']) - 1`；`_on_channel_select()`/`_apply_channel()` 改用 `ch_id - 1` 作数组下标。
+  - `channels.json`：重写为 6 条 id 1~6 的 CH1~CH6 配置。
+- 影响范围：配置表只显示 6 行；`save_channels()` 写出的 JSON 结构随之变为 6 条；服务 socket（sock0/sock7）不再出现在配置界面。
+- 验证方式：`python -m py_compile device_finder.py` 退出码 0；`python -c` 加载 `channels.json` 输出 6 条且 id 1~6、CH3/CH4 为 50010/50011 使能；`load_channels()` 实测输出 6 条一致。
+- 遗留风险 / 待办：本地配置仍未下发设备（协议未扩展）；无。
+- 关联记录：63、65
+
+### [68] 固件 netch 增加 TCP/UDP 客户端与服务端角色配置
+- 时间：2026-12-08 16:21
+- 类型：功能新增
+- 触发来源：用户「现在是有了 TCP 和 UDP，可是没有关于客户端和服务端的配置」
+- 问题现象 / 需求描述：通道配置已有 TCP/UDP 模式选择，但没有角色（Server/Client）配置；固件 `netch_cfg_t` 虽预留 `remote_ip/remote_port` 字段，`open_socket()` 却对 TCP 一律 `listen()`，无法实现主动连接远端的客户端通道。
+- 根本原因：配置结构缺少 `role` 字段，且 TCP 分支无条件调用 `listen()`，无 Client 连接与断线重连逻辑。
+- 改动位置：`Core/Inc/netch.h`、`Core/Src/netch.c`
+- 改动内容：
+  - `netch.h`：新增 `NETCH_ROLE_SERVER`/`NETCH_ROLE_CLIENT` 常量；`netch_cfg_t` 增加 `uint8_t role` 字段，`remote_ip`/`remote_port` 明确为 Client 模式目标。
+  - `netch.c`：新增 `NETCH_CONNECT_RETRY_MS=1000u`；通道状态增加 `connect_tick`；`open_socket()` 按角色分支——TCP Server 调 `listen()`，TCP Client 调 `connect(sn, remote_ip, remote_port)`，UDP 保持固定对端预设；`netch_poll()` 增加 TCP Client 维护——`SOCK_ESTABLISHED` 清 `Sn_IR_CON` 并刷新计时，`SOCK_CLOSED` 按 1s 节流 `open_socket()` 重连，`SOCK_INIT` 等握手期间跳过普通故障检测；文件头注释同步补充角色说明。
+- 影响范围：TCP 通道行为由角色决定，默认 `role=0`（Server）保持原 `listen()` 行为；UDP 通道不受角色影响，仍按是否有对端 IP 决定预设目标；无调用方需改动（新字段默认零值即 Server）。
+- 验证方式：`gcc -fsyntax-only -w -DSTM32F103xB` 对 `netch.c` 退出码 0；`read_lints` 无 error。
+- 遗留风险 / 待办：TCP Client 的 CON 中断在轮询中统一清除，若业务层需自己处理连接事件需再约定；断线重连间隔 1s 为经验值待实机调校；未上板联调；配置仍未下发设备（协议未扩展）。
+- 关联记录：61、65、69
+
+### [69] 上位机通道配置增加角色与远端地址
+- 时间：2026-12-08 16:21
+- 类型：功能新增
+- 触发来源：用户「现在是有了 TCP 和 UDP，可是没有关于客户端和服务端的配置」
+- 问题现象 / 需求描述：上位机通道配置表只有模式(TCP/UDP)、端口、使能，无法设置 Server/Client 角色，Client 模式所需的远端 IP/端口也无入口。
+- 根本原因：`channels.json` 结构与界面字段只有 proto/port/enable，缺少角色与远端参数。
+- 改动位置：`host/device_finder.py`、`host/channels.json`
+- 改动内容：
+  - `device_finder.py`：新增 `ROLE_TEXT=('Server','Client')` 与 `_valid_ip()`（IPv4 点分十进制校验，非法返回 None）；`load_channels()` 默认 6 条增加 `role='Server'`、`remote_ip='0.0.0.0'`、`remote_port=0`，读取时校验角色∈ROLE_TEXT、IP 合法、端口 0..65535 才覆盖；表格列扩展为 ID/通道/模式/角色/端口/远端IP/远端口/使能；编辑区增加角色 Combobox 与远端 IP/端口输入；`_render_channels()`/`_on_channel_select()`/`_apply_channel()` 纳入新字段并对远端 IP 与端口做校验；`save_channels()` 备注更新。
+  - `channels.json`：6 条配置均补上 `role`、`remote_ip`、`remote_port` 字段，默认值与固件一致。
+- 影响范围：配置表列数增加；保存的 JSON 结构新增三个字段；旧 JSON 缺字段时 `load_channels()` 用默认值补齐，向后兼容。
+- 验证方式：`python -m py_compile device_finder.py` 退出码 0；实测 `load_channels()` 输出 6 条且含角色/远端字段；`_valid_ip('192.168.1.2')` 通过、`_valid_ip('999.1.1.1')` 返回 None；`read_lints` 无 error。
+- 遗留风险 / 待办：角色配置仅本地保存，未下发设备；Client 模式的实际连接行为依赖固件记录 68，需联机验证。
+- 关联记录：67、68
+
+### [70] 调整上位机界面比例，通道配置完整显示
+- 时间：2026-12-08 16:26
+- 类型：重构优化
+- 触发来源：用户「上位机的比例不合适，最后的配置选项都没有显示完整。而且每次打开都需要拖动，设备列表显示的区域太大了」
+- 问题现象 / 需求描述：窗口固定 `1120x520` 偏小；右侧配置区固定 330px，装不下 8 列通道表（列宽合计 394px）与两行编辑区，底部内容被裁切；左侧设备列表 `height=18` 且 `expand=True`，占据过多垂直空间，每次打开需拖动窗口才能看到完整配置。
+- 根本原因：窗口尺寸硬编码且偏小；左右分栏用 pack + 固定宽度 + 左侧 expand，导致空间分配失衡；右侧内容宽度超出固定容器。
+- 改动位置：`host/device_finder.py`（`App.__init__`、`App._build_ui`）
+- 改动内容：
+  - `__init__()`：窗口尺寸改为按屏幕自适应——宽 `min(1400, max(1180, 屏宽*0.92))`、高 `min(860, max(720, 屏高*0.88))`，窗口居中，并设 `minsize(1180,700)`。
+  - `_build_ui()`：`main` 改用 grid，列权重 3:2（设备列表:配置区）、行权重 1；左侧 `tree` 行数由 18 减到 12，用 grid 占满左侧；右侧取消固定宽度 330 与 `pack_propagate(False)`，改 grid 占满右列；右侧内部 `cfg`/`ch` 用 grid（上固定高度、下占满剩余），`ch` 内表格/编辑区/按钮也统一改 grid，消除 pack/grid 混用风险。
+- 影响范围：仅界面布局，不改变任何配置数据、协议与业务逻辑；窗口在 ≥1180x700 屏幕上能一次显示完整配置，小屏按最小尺寸可能仍需少量滚动。
+- 验证方式：`python -m py_compile device_finder.py` 退出码 0；stub 掉网络操作后实际构建 UI 并 `update()` 成功，窗口实测 1324x792、通道表 8 列、设备列表 12 行；`read_lints` 无 error。
+- 遗留风险 / 待办：极小屏（<1180x700）受 `minsize` 限制可能需滚动；未做多分辨率人工视觉复核，仅验证了运行时构建成功与关键尺寸。
+- 关联记录：67、69
+
+### [71] 修复 TCP 通道无法建立连接的状态机缺陷
+- 时间：2026-12-08 16:37
+- 类型：缺陷修复
+- 触发来源：用户「现在改了通道的模式之后，发现 TCP 的 socket 并没有办法建立连接」
+- 问题现象 / 需求描述：把通道模式改为 TCP 后，socket 无法建立/维持连接。
+- 根本原因：`netch_poll()` 中 TCP 分支只处理了 Client 的 `SOCK_ESTABLISHED`/`SOCK_CLOSED`，Server/Client 进入 `SOCK_CLOSE_WAIT` 时无任何处理，socket 卡死无法重建；且 TCP Client 未校验远端 IP/端口，默认 `0.0.0.0:0` 直接下发 `connect()` 必然失败。
+- 改动位置：`Core/Src/netch.c`（`open_socket()`、`netch_poll()`）
+- 改动内容：
+  - `open_socket()`：TCP Client 模式下先校验远端 IP 非全 0 且 `remote_port != 0`，否则返回失败码 1，避免无效 connect。
+  - `netch_poll()`：TCP 分支改为 Server/Client 通用状态机——`SOCK_ESTABLISHED` 清 `Sn_IR_CON` 并刷新计时；`SOCK_CLOSE_WAIT`/`SOCK_CLOSED` 在 1s 节流后 `close` + `reset_io` + `open_socket()` 按角色重建（Server 走 listen、Client 走 connect）；`SOCK_INIT`/`SOCK_LISTEN` 保持等待；TCP 通道统一 `continue`，不再落入下方通用故障切换。
+- 影响范围：仅固件 TCP 通道连接行为；UDP 通道与透传逻辑不变；现有 main.c 通道仍为 UDP，不受影响。
+- 验证方式：`gcc -fsyntax-only -w -DSTM32F103xB` 对 `netch.c` 退出码 0；`read_lints` 无 error。
+- 遗留风险 / 待办：未上板联调，TCP 握手、CLOSE_WAIT 重建、1s 重连间隔需实机验证；上位机通道配置仍未下发设备——若期望在界面改 TCP 后设备生效，需另加配置下发协议，本次未涉及。
+- 关联记录：68、69
+
+### [72] 实现通道配置下发协议 SET_CH 与 Flash 持久化
+- 时间：2026-12-08 16:58
+- 类型：功能新增
+- 触发来源：用户确认「实现完整下发+持久化（固件新增 SET_CH 消息解析并写 devcfg Flash，上位机加“下发通道配置”按钮；断电后配置保留）」；背景是用户在上位机改 TCP 后设备无反应，经代码证据确认配置从未下发。
+- 问题现象 / 需求描述：上位机通道配置（含 TCP/UDP、角色、端口、远端）仅存本地 JSON，`discover()`/`save_config()` 只发 MSG_DISCOVER/MSG_SET_ALL，固件 REPLY 与 devcfg 均无通道字段，main.c 硬编码 UDP。结果：界面改 TCP 后设备仍跑 UDP，断电重启也不保留，TCP 客户端连不上、服务端无客户端连入。需求：下发通道配置到设备、写 Flash、断电保留。
+- 根本原因：协议层缺少 SET_CH 消息、devcfg 缺少通道字段、上电初始化未从持久化配置加载通道。
+- 改动位置：
+  - 固件：`Core/Inc/devcfg.h`、`Core/Src/devcfg.c`、`Core/Src/discovery.c`、`Core/Src/main.c`
+  - 上位机：`host/device_finder.py`
+- 改动内容：
+  - `devcfg.h`：新增 `devcfg_ch_t`（11B：proto/role/port/remote_ip[4]/remote_port/enable）与 `DEVCFG_CH_COUNT=6`、proto/role 常量；`devcfg_t` 末尾 crc 之前增加 `ch[6]`；新增 `devcfg_set_ch()`。
+  - `devcfg.c`：DEVCFG_VERSION 升 2（旧 v1 数据失效回默认）；默认配置中 CH3/CH4 为 UDP Server 50010/50011 使能，与上位机 channels.json 一致；实现 `devcfg_set_ch()` 安全拷贝。
+  - `discovery.c`：新增 MSG_SET_CH=7、payload 长度常量 66B（6×11B）；新增 `discovery_send_ack_result()` 带结果 ACK，原 `discovery_send_ack()` 复用它；新增 `discovery_ch_apply()` 解析 6 通道→写 devcfg→devcfg_save()→关闭所有通道→按新配置 netch_open；新增 `discovery_on_set_ch()`；注册表增加 SET_CH 行（TARGET_EXACT，min=max=66）。
+  - `main.c`：上电通道初始化由硬编码 UDP 改为遍历 `devcfg_get()->ch[]`，按 enable 与 proto/role 调 netch_open，再 bridge_start。
+  - `device_finder.py`：新增 MSG_SET_CH=7、CH_PROTO/CH_ROLE 映射；新增 `_apply_channels_to_device()` 用 `struct.pack('>BBH4sHB')` 组 66B payload 广播下发并设 pending_set 等 ACK；通道区“保存配置文件”按钮旁增加“下发到设备”按钮；用显式 str/int 转换消除联合类型 lint 错误。
+- 影响范围：devcfg 结构变大（仍在 1KB 页内），版本升级会使旧 Flash 配置失效并回默认（含网络参数，需重新配置）；固件新增一种 UDP 配置消息，旧上位机不受影响；通道配置下发后即时重建通道并持久化，断电保留。
+- 验证方式：`gcc -fsyntax-only -w -DSTM32F103xB` 对 devcfg.c/discovery.c/netch.c/main.c 退出码 0；`python -m py_compile device_finder.py` 退出码 0；SET_CH payload 实测 66B 与固件 `DISC_SET_CH_LEN` 一致；UI stub 构建成功、`_apply_channels_to_device` 存在；`read_lints` 对改动文件 error 数 0。
+- 遗留风险 / 待办：未上板联调，SET_CH 下发/ACK/Flash 写入/通道重建全链路需实机验证；devcfg 版本升 2 导致旧配置（含网络参数）一次性丢失，需重新下发 SET_ALL；REPLY 仍未回报通道配置，上位机无法回读实际通道状态，只能靠 ACK 确认；TCP 通道的 CLOSE_WAIT 重建仍依赖记录 71 的修复，需一并验证。
+- 关联记录：68、69、70、71
+
+### [73] 上位机布局改为 place 自由模式并建立坐标参考文档
+- 时间：2026-12-09 11:59
+- 类型：重构优化
+- 触发来源：用户「想使用第三种排布模式自由模式，就是使用坐标和大小来约定；排布数据保存在 MD 文件做参考；MD 修改不作为程序数据源，只作为 AI 修改源码的依据」；确认项：自适应窗口+相对坐标、文档放 `host/UI_LAYOUT.md`、只改布局功能不变。
+- 问题现象 / 需求描述：当前界面用 grid 网格隔断布局（记录 70 引入），用户希望改为 place 自由模式——用坐标和大小约定控件位置，并建 MD 文档记录坐标，防止位置被改乱、保证生成稳定；程序运行时不读 MD，仅 AI 改源码时参考。
+- 根本原因：grid 布局由容器权重与行列决定位置，无法用显式坐标固定；需要一个稳定的、可审计的坐标来源供 AI 维护。
+- 改动位置：`host/device_finder.py`（`App._build_ui`）、新增 `host/UI_LAYOUT.md`
+- 改动内容：
+  - `device_finder.py`：`_build_ui()` 全部控件由 pack/grid 改为 `place()`。大区域用相对坐标（bar `relwidth=1.0`、main `relx=0/rely=0/relwidth=1.0/relheight=1.0` + 像素偏移、left 0.60/right 0.40、status `rely=1.0` 贴底）；控件本体用固定像素宽高（工具栏按钮、参数区各行、通道表格与编辑区、按钮行）。所有变量名、事件绑定、数据逻辑、`self._render_channels()` 调用完全保留。
+  - `UI_LAYOUT.md`（新建）：记录窗口基准（宽 clamp(1180,屏宽×0.92,1400)、高 clamp(720,屏高×0.88,860)）、层级结构、每个控件的 relx/rely/x/y/relwidth/relheight/width/height 表格、变更规则（先改文档再改源码、运行时不读文件、验证两种尺寸不越界）。
+- 影响范围：仅界面布局方式，配置数据、协议、网络逻辑不变；窗口仍自适应屏幕，大区域随缩放，控件尺寸固定。
+- 验证方式：`python -m py_compile device_finder.py` 退出码 0；`read_lints` error 数 0；stub 网络后实际构建 UI，窗口 1324×792，根级 3 个控件全部 `place` 管理，状态栏 y=762 高 28 贴底，tree 与 ch_tree 定位正常。
+- 遗留风险 / 待办：未在极小屏（1180×700）和多分辨率下人工视觉复核，仅验证了运行时构建与关键坐标；place 固定像素控件在窗口缩到最小时可能出现编辑区右侧控件贴近边界，需实机确认。
+- 关联记录：70、72
+
+---
+
+### [74] 上位机设备列表精简展示列并统一 session/seq 自增
+- 时间：2026-12-09 16:03
+- 类型：重构优化
+- 触发来源：用户需求摘要「设备列表去掉端口、工作模式两列并清理冗余；session/seq 自增逻辑多处重复，统一收口」
+- 问题现象 / 需求描述：
+  - 设备列表 Treeview 原含「端口 / 工作模式」两列，对用户无展示价值（回复帧的 port/mode 仅协议占位），需移除并同步更新渲染与应答解析。
+  - 与端口/工作模式对应的 `MODE_TEXT` 常量失去引用，成为死代码。
+  - `session`、`seq` 自增（含 32/16 位回绕）在 `discover`、`save_config`、`_apply_channels_to_device` 三处重复，易漏改导致计数错位。
+- 根本原因：设备列展示项与协议字段解耦不彻底；计数器自增逻辑散落多处未收口。
+- 改动位置：`host/device_finder.py`（常量区、`_build_ui`、`_next_seq`、`_on_reply`、`_render`、`discover`、`save_config`、`_apply_channels_to_device`）
+- 改动内容：
+  1. 设备列表列由含 port/mode 的 9 列精简为 7 列：`cols = ('no','name','mac','ip','port','mode','fw','status','last')` → `('no','name','mac','ip','fw','status','last')`；`widths` 与表头文本同步删除「端口 / 工作模式」；`_render()` 的 `values` 元组移除 `d['port']`、`d['mode']`。
+  2. `_on_reply()`：`struct.unpack(REPLY_FMT, ...)` 中 port/mode 改为丢弃占位 `_port`、`_mode`；`self.devices[mac]` 不再写入 `port`/`mode` 键。
+  3. 删除无引用常量 `MODE_TEXT`。
+  4. 新增 `_next_seq()` 统一自增：
+     ```
+     def _next_seq(self):
+         self.session = (self.session + 1) & 0xFFFFFFFF
+         self.seq = (self.seq + 1) & 0xFFFF
+         return self.session, self.seq
+     ```
+     `discover`、`save_config`、`_apply_channels_to_device` 三处原先各自执行 `self.session = (self.session + 1) & 0xFFFFFFFF; self.seq = (self.seq + 1) & 0xFFFF` 改为调用 `self._next_seq()`；`build_frame(..., self.session, ..., self.seq, ...)` 读取顺序不变。
+- 影响范围：设备列表展示列与渲染/应答解析；三个消息发送点的计数器语义（行为不变，仅收口）；协议帧、网络逻辑、通道配置逻辑不变。
+- 验证方式：`python -m py_compile device_finder.py` 退出码 0；`read_lints` error 0；打桩 `_open_socket`/`discover`/`_poll` 后构建 Tkinter UI 成功，`COLS ('no','name','mac','ip','fw','status','last')`，调用 `_next_seq()` 后 session、seq 各 +1（`SEQ_OK True`）。
+- 遗留风险 / 待办：未在真实设备上复核列表列宽与发现流程视觉观感；`REPLY_FMT` 仍按 42B 解析以兼容旧协议，port/mode 字段保留解析但不再展示，属预期。
+- 关联记录：73
+
+---
+
+### [75] 选中设备时定向查询并回填最新配置
+- 时间：2026-12-09 16:03
+- 类型：功能新增
+- 触发来源：用户需求「点击列表中的设备时，确保右侧配置选项里的内容是最新获取到的设备配置」
+- 问题现象 / 需求描述：点选设备后，右侧「参数配置」区的 IP/掩码/网关/名称/IP 模式只读取本地缓存 `self.devices` 里的旧值（`_show_detail` 仅从缓存取数），不会主动向设备重新查询。若设备配置在别处已变更，或缓存是较早的广播发现结果，右侧显示的可能不是设备当前最新配置。
+- 根本原因：`_on_select` 只调用了 `_show_detail(mac)`，而 `_show_detail` 是纯读缓存；选中动作缺少一次「向目标设备请求最新状态」的主动查询。
+- 改动位置：`host/device_finder.py`（`__init__`、新增 `_query_device`、`_on_select`、`_on_reply`）
+- 改动内容：
+  1. `__init__` 新增实例字段 `self.pending_query = None`，记录待回填的定向查询 `(session, mac)`。
+  2. 新增 `_query_device(mac)`：把 `mac` 转成 6 字节 target，`_next_seq()` 后以 `build_frame(MSG_DISCOVER, session, target, HOST_MAC, seq)` 发定向 DISCOVER，并 `self.pending_query = (session, mac)`；发送失败时清空 `pending_query` 并提示。固件对「非广播且非本机 MAC」的 DISCOVER 不做应答，故只有目标设备回复。
+  3. `_on_select` 在 `self._show_detail(mac)` 之后追加 `self._query_device(mac)`：点选即先填缓存值（秒级反馈），随即发定向查询，最新 REPLY 到达后再覆盖为真实值。
+  4. `_on_reply` 在 `self._render()` 之后：若 `pending_query` 非空且 `frame['session']` 与 MAC 均匹配，则清空 `pending_query` 并调用 `self._show_detail(mac)` 回填最新配置。
+- 影响范围：`discover()` 广播发现逻辑不变；仅新增点选后的定向查询。定向 DISCOVER 的 REPLY 仍会走 `_on_reply` 更新 `self.devices` 并刷新列表，行为与广播发现一致。`save_config`、`_apply_channels_to_device`、协议帧、固件 `discovery.c` 均无改动。
+- 验证方式：`python -m py_compile` 退出码 0；`read_lints` 无 error（仅既有 basedpyright 类型标注告警）；打桩后冒烟测试：`QUERY_TARGET_OK True`（target 等于该设备 MAC）、session 递增、`pending_query` 记录正确；用匹配 session 的 REPLY 触发 `_on_reply` 后 `IP=192.168.97.200 / SN / GW / NAME=测试设备 / MODE=静态` 均正确回填、`pending_query` 清除、`selected_mac` 正确；session 不匹配的 REPLY 不会误清除查询状态（`STILL_PENDING_AFTER_MISMATCH True`）。
+- 遗留风险 / 待办：未在真实设备上验证定向 DISCOVER 的应答时效与「点选后短暂显示缓存值、随后刷新为最新值」的视觉观感；若设备离线，`pending_query` 会残留至下次点选/下次广播 REPLY 命中，属预期（无超时清理机制）。
+- 关联记录：74
+
+---
+
+### [76] 通道配置重构为单一 mode 字段并精简界面
+- 时间：2026-12-09 16:03
+- 类型：重构优化
+- 触发来源：用户需求「配置界面布局协调（消除空缺与截断）；通道列表只显示通道号/模式/使能，详情选中后才显示、未选中空白；模式与角色合并为 UDP / TCP SER / TCP CLI 三种，后续可能加 HTML」
+- 问题现象 / 需求描述：
+  - 界面布局不协调：参数配置区「保存配置」按钮被通道配置分组框截断；通道表格下方与远端口行下方存在大片空白；右侧配置区贴近窗口右边框。
+  - 通道表格原含 8 列（ID/通道/模式/角色/端口/远端IP/远端口/使能），信息过载，用户希望列表只保留通道号、模式、使能三列，其余详情在选中通道后于参数区显示。
+  - 通道「模式」与「角色」是两个独立下拉，实际合法组合只有 UDP、TCP+Server、TCP+Client 三种，存在语义模糊（如 UDP+Client）与冗余。
+- 根本原因：通道配置的数据模型用 `proto`+`role` 两个字段表达（底层 W5500 socket API 需要这两维），但用户视角是单一「模式」概念；界面把全部字段平铺展示，未做「列表摘要 + 详情面板」分层。
+- 改动位置：
+  - `host/device_finder.py`（常量区、`load_channels`、`save_channels`、新增 `_mode_from_item`/`mode_text`/`mode_to_proto_role`、`_build_ui` 通道区、`_render_channels`、新增 `_clear_channel_edit`、`_on_channel_select`、`_apply_channel`、`_apply_channels_to_device`）
+  - `host/channels.json`（v1 → v2，字段 `proto`/`role` → `mode`）
+  - `Core/Inc/devcfg.h`、`Core/Src/devcfg.c`、`Core/Src/discovery.c`、`Core/Src/main.c`（固件 `devcfg_ch_t` 用 `mode` 替换 `proto`+`role`）
+- 改动内容：
+  1. 上位机定义 `CH_MODE_UDP=0 / CH_MODE_TCP_SER=1 / CH_MODE_TCP_CLI=2`，`CH_MODE_TEXT`、`CH_MODE_BY_NAME`、`MODE_TEXT=('UDP','TCP SER','TCP CLI')`；`mode_to_proto_role()` 完成 mode→(proto,role) 映射（供协议层使用）。
+  2. `channels.json` 版本升到 2，通道项 `proto`/`role` 合并为 `mode`（CH3=1 TCP SER、CH4=2 TCP CLI、其余 0 UDP）；`load_channels` 兼容旧格式（`_mode_from_item` 把旧 proto+role 换算成 mode），`save_channels` 写新格式。
+  3. 通道表格列精简为 `('id','name','mode','en')`，宽度 (36,70,110,60)；模式列显示 `mode_text(mode)` 的文本。
+  4. 新增 `ttk.LabelFrame('通道参数')` 编辑面板，`_clear_channel_edit()` 在未选中时清空端口/远端IP/远端口/使能（模式回默认 UDP）；`_on_channel_select` 选中后回填详情，取消选中时清空。
+  5. 编辑区控件调整：模式用单一下拉（`MODE_TEXT` 三项）替换原「模式+角色」两个下拉；端口/远端IP/远端口/使能/应用按钮重排为两行，放在通道参数面板内。
+  6. `_apply_channel` 用 `CH_MODE_BY_NAME.get(self.ch_mode.get())` 取 mode；`_apply_channels_to_device` 用 `struct.pack('>BH4sHB', mode, port, ip, rport, en)`（通道项由 11B 缩为 10B）。
+  7. 固件：`devcfg_ch_t` 用 `mode`（`DEVCFG_CH_MODE_UDP/TCP_SER/TCP_CLI`）替换 `proto`+`role`；`devcfg_default` 通道默认值改为 `mode`；`discovery.c` 的 `DISC_CH_ENTRY_LEN` 11→10，`discovery_ch_apply` 按 `mode[1] port[2] ip[4] rport[2] en[1]` 解码并映射到 `netch_cfg_t.proto/role`；`main.c` 通道加载同样按 mode 映射。
+- 影响范围：通道配置的数据结构（json / devcfg / SET_CH 协议帧）统一为 mode 单字段；`netch_cfg_t` 与 W5500 socket API 仍保留 proto+role 两维（硬件接口决定，仅在上层收敛为 mode）。协议 SET_CH 通道项长度 11B→10B，需与固件同版本同步更新；旧 Flash 里存的 11B×6 通道配置与新固件不兼容（版本号未升，需重新下发或擦除 Flash）。
+- 验证方式：上位机 `py_compile` 退出码 0、`read_lints` error 0；UI 冒烟测试通过：`CH_COLS ('id','name','mode','en')`、`MODE_TEXT ('UDP','TCP SER','TCP CLI')`、未选中时参数区空白、选中 CH4 正确回填 `TCP CLI/5044/192.168.97.122/6888/True`；load/save 往返正确（CH3=1、CH4=2、无 proto/role 残留字段）。固件 `gcc -fsyntax-only` 对 `devcfg.c`/`discovery.c`/`main.c` 均退出码 0（仅 core_cm3.h 既有 cast 警告与 main.c 既有 memset/memcpy 隐式声明警告，均非本次引入）。
+- 遗留风险 / 待办：未在真实设备验证 SET_CH 新帧（10B 通道项）的收发与 Flash 持久化；旧版固件/旧 Flash 与新协议不兼容（需同步刷固件并重新下发通道配置）；`netch.c` 第 39 行 `netch_chan_t.proto` 运行时字段疑似从未赋值但第 228/362 行被读取（预先存在的隐患，未在本次处理）；「HTML」模式尚未加入，后续可按需扩展 `CH_MODE_HTML`。
+- 关联记录：63、67、69、72
+
+---
+
+### [77] 协议升 v3：REPLY 上报通道数，通道区跟随选中设备
+- 时间：2026-12-09 16:03
+- 类型：功能新增
+- 触发来源：用户需求「没有设备信息时通道区应空白；每台设备启用的通道数量不固定，取决于设备实际开启了多少通道（由固件编译期宏决定，而非运行时 enable）」
+- 问题现象 / 需求描述：原通道配置是启动时从 `channels.json` 读取的固定 6 路，与具体设备无关；未选中设备时通道区也始终显示 6 路；不同设备即使编译期通道能力不同，上位机也无法得知，一律显示 6 路。
+- 根本原因：通道数量是固件编译期常量（`DEVCFG_CH_COUNT=6`），但 REPLY 未上报该能力，上位机只能硬编码 6 路；通道数据源是全局 `channels.json` 而非设备。
+- 改动位置：
+  - `host/device_finder.py`（版本常量与校验、`REPLY_CH_HDR_FMT`/`CH_ENTRY_FMT`、`_on_reply`、`_show_detail`、新增 `_set_channels`、`_render_channels`、`_on_select`、`_apply_channels_to_device`、删除 `load_channels`/`save_channels`/`_mode_from_item`/`CHANNEL_FILE` 及 `json`/`os` import）
+  - `Core/Src/discovery.c`（版本宏、`discovery_calc`、`discovery_parse`、`discovery_on_discover`、缓冲区大小、通道扩展段宏）
+- 改动内容：
+  1. 协议版本 v2→v3：上位机 `VERSION_V1=1/VERSION_V2=2/VERSION=3`；`_calc` 与固件 `discovery_calc` 把 v3 纳入 CRC16 分支；`parse_frame`/`discovery_parse` 接受 v1/v2/v3。
+  2. REPLY 尾部新增通道扩展段（仅 v3 固件写入）：`ch_count[1]` + 每路 `mode[1] port[2] ip[4] rport[2] en[1]`（10B，与 SET_CH 通道项一致）。固件 `discovery_on_discover` 用 `devcfg_get()` 上报 `DEVCFG_CH_COUNT` 及全部通道；`DISCOVERY_BUF_SIZE` 128→160（REPLY 总长 28+51+1+60=140B）。
+  3. 上位机 `_on_reply` 解析尾部通道段，写入 `devices[mac]['ch_count']` 与 `['channels']`（列表，每项含 id/name/mode/port/remote_ip/remote_port/enable）；按长度容错，旧固件无通道段则 `ch_count=0`、`channels=[]`。
+  4. 通道区完全跟随选中设备：`self.channels` 初始化为空 `[]`；`_show_detail(None)` 时 `_set_channels([])` 清空；选中设备时 `_set_channels(d['channels'])` 渲染；`_on_reply` 更新当前选中设备通道后 `_set_channels` 同步。`_render_channels` 空列表时清空表格并 `_clear_channel_edit()`。
+  5. 移除「保存配置文件」按钮与 `load_channels`/`save_channels`/`_mode_from_item`/`CHANNEL_FILE` 死代码（通道不再来自本地文件）；`_apply_channels_to_device` 下发当前设备通道，文案改为动态通道数，空通道时提示。
+- 影响范围：协议 v3 的 REPLY 帧格式（新增可变长通道段）；上位机通道区数据流由「全局文件」改为「设备上报」；固件 REPLY 构造。`SET_CH` 仍按设备通道下发。旧固件（v2）不写通道段，上位机按长度容错仍可显示设备基础信息，但通道区为空。
+- 验证方式：上位机 `py_compile` 退出码 0、`read_lints` error 0；UI 冒烟测试通过：无设备时 `channels=[]`/表格 0 行；构造 3 路通道设备 REPLY 后 `ch_count=3`、选中后表格 3 行（CH1 UDP / CH2 TCP SER / CH3 TCP CLI）、取消选中后表格 0 行且 `channels=[]`。固件 `gcc -fsyntax-only` 对 `devcfg.c`/`discovery.c`/`main.c` 无 error。
+- 遗留风险 / 待办：未在真实设备验证 v3 REPLY 通道段收发与不同通道数设备的上报；旧 v2 固件与新上位机互通时通道区为空（预期）；`channels.json` 文件保留于磁盘但不再被读取，是否删除待用户确认；`CHANNEL_NAMES` 仅 6 个名，若设备通道数>6 会回退为 `CH{i+1}`（当前固件 `DEVCFG_CH_COUNT=6`，暂不会超）。
+- 关联记录：74、75、76
+
+---
+
+### [78] 取消自动轮询广播并修复保存配置按钮显示
+- 时间：2026-12-09 16:03
+- 类型：缺陷修复 / 重构优化
+- 触发来源：用户需求「不用总在上位机中查询数据，只在需要获取的时候查询一次即可，不用一直刷新；参数配置里的保存配置按钮没有显示完整」
+- 问题现象 / 需求描述：
+  - 上位机启动即自动广播 `discover()`，且 `_poll` 每 3 秒按「自动(3s)」复选框自动再次广播，导致不断刷新查询设备。
+  - 参数配置区的「保存配置」按钮被通道配置分组框遮挡，只显示上半截。
+- 根本原因：
+  - `_poll` 末尾 `if self.auto.get(): self.discover()` + `root.after(3000, ...)` 造成周期广播；`__init__` 末尾 `self.discover()` 启动即广播。
+  - 参数配置区 `cfg` 高度固定 208，但内部按钮 `y=176 + height 28 = 204`，叠加 LabelFrame 边框后空间不足，按钮底部被下方通道配置区（`y=220`）覆盖。
+- 改动位置：`host/device_finder.py`（`__init__`、`_poll`、`_build_ui` 工具栏与参数配置区/通道配置区高度）
+- 改动内容：
+  1. `_poll`：删除 `if self.auto.get(): self.discover()`，`root.after(3000, ...)` 改为 `root.after(200, ...)`，仅保留收包处理（REPLY/ACK），不再主动广播。
+  2. `__init__`：删除末尾 `self.discover()`，启动不再自动广播。
+  3. `_build_ui`：删除「自动(3s)」复选框及 `self.auto`；「发现设备」按钮保留（手动一次性查询）。
+  4. 参数配置区 `cfg` 高度 208→216，通道配置区起始 `y=220→228`、`height=-224→-232`，保证「保存配置」按钮（底边 204）完整显示。
+- 影响范围：仅上位机查询节奏与界面布局；`_on_nic_change` 中的 `discover()`（切换网卡后手动重新发现）与点选设备时的 `_query_device`（定向查询）保留，仍属「需要时查询一次」。固件、协议均无改动。
+- 验证方式：`python -m py_compile` 退出码 0；`read_lints` error 0；UI 冒烟测试：启动后 `DISCOVER_CALLS_ON_INIT 0`（不再自动广播）；`place_info` 显示按钮相对 cfg `y=176 + height 28 = 204 ≤ cfg height 216`，`FITS`（按钮完整显示）。
+- 遗留风险 / 待办：未在真实设备验证「手动点发现设备」与「点选设备定向查询」的实际交互体验；`_poll` 的 `after(200)` 为收包处理节拍，若未来要省资源可改事件驱动，当前 200ms 开销可忽略。
+- 关联记录：74、75、77
+
+---
+
+### [79] 修复点选设备后反复定向查询导致界面卡死
+- 时间：2026-12-09 16:03
+- 类型：缺陷修复
+- 触发来源：用户报告「点选列表中的设备、获取到数据之后就卡死了」，并附 Ctrl+C 中断时的 traceback（中断命中 `_on_select` 的 `self.tree.selection()`）
+- 问题现象 / 需求描述：点选设备后界面卡死（看似无响应），用户需 Ctrl+C 强停。
+- 根本原因：形成「查询→应答→渲染→重选→再查询」的无限循环：
+  1. 点选设备 → `_on_select` → `_query_device(mac)` 发定向查询。
+  2. 设备 REPLY 到达 → `_on_reply` → `_render()`。
+  3. `_render()` 对当前选中设备执行 `self.tree.selection_set(item)`（保持高亮），该操作触发 `<<TreeviewSelect>>` 事件 → 再次进入 `_on_select`。
+  4. `_on_select` 每次都无条件 `_query_device(mac)`，`_next_seq()` 递增 session 后又发新查询，设备持续应答，循环不断。
+  之前 `after(3000)` 的轮询节奏较慢稀释了此循环，本会话将 `_poll` 改为 `after(200)` 后循环更密集，卡死更明显。
+- 改动位置：`host/device_finder.py`（`_on_select`）
+- 改动内容：`_on_select` 中在调用 `_show_detail(mac)` 前先取 `changed = (mac != self.selected_mac)`，仅当选中设备**发生变化**时才 `_query_device(mac)`。`_render` 程序化重选（`selection_set`）时 `mac` 与 `self.selected_mac` 相同，`changed=False`，不再发查询，打破循环。
+- 影响范围：仅上位机 `_on_select` 的查询触发条件；点选新设备仍会定向查询一次（符合「需要时查询一次」），同设备重复触发（含 `_render` 重选）不再查询。固件、协议无改动。
+- 验证方式：`python -m py_compile` 退出码 0；`read_lints` error 0；冒烟测试：首次点选 `_query_device` 调用 1 次，随后 REPLY 到达触发 `_render`/`_on_select` 重选后调用次数仍为 1（`QUERIES_AFTER_REPLY 1`、`QUERIES_AFTER_RESELECT 1`），无重复查询。
+- 遗留风险 / 待办：未在真实设备上复现原始卡死并确认修复后流畅；若未来需要「同设备再次点选强制刷新」，可另加显式「刷新」按钮而非依赖选中事件。
+- 关联记录：75、78
+
+---
+
+### [80] 选择 DHCP 时禁用 IP/掩码/网关输入框
+- 时间：2026-12-09 16:03
+- 类型：功能新增
+- 触发来源：用户需求「上位机中如果选择了 DHCP 就不应该能配置 IP 地址了，只能查看获取到的地址信息」
+- 问题现象 / 需求描述：选择 DHCP 后，IP/掩码/网关输入框仍可编辑，用户可能误改这些应由 DHCP 服务器下发的参数。
+- 根本原因：IP/掩码/网关输入框未随「IP 模式」联动禁用；`ip_mode` 下拉切换时无状态联动逻辑。
+- 改动位置：`host/device_finder.py`（`_build_ui`、新增 `_on_ip_mode_change`）
+- 改动内容：
+  1. `_build_ui`：保存 IP/掩码/网关三个输入框的引用为 `self.ip_entry`/`self.sn_entry`/`self.gw_entry`；给 `self.ip_mode` 加 `trace_add('write', self._on_ip_mode_change)`。
+  2. 新增 `_on_ip_mode_change`：根据 `ip_mode` 是否为「动态(DHCP)」设置三个输入框 `state` 为 `disabled` 或 `normal`。
+  3. `_show_detail` 里 `ip_mode.set(...)` 会触发 trace，自动联动禁用/启用；DHCP 模式下输入框仍显示设备上报的地址（`d['ip']`/`d['sn']`/`d['gw']`），但不可编辑。
+- 影响范围：仅上位机 IP 模式切换时的输入框状态；`save_config` 下发逻辑不变（DHCP 模式下 IP 字段仍携带当前显示值作为静态回退参数，符合固件 `netcfg_apply` 语义）。固件、协议无改动。
+- 验证方式：`python -m py_compile` 退出码 0；`read_lints` error 0；UI 冒烟测试：初始 `normal`；切「动态(DHCP)」后 `disabled`；切回静态后 `normal`；选中 DHCP 设备后 `disabled` 且 IP 显示 `192.168.97.55`。
+- 遗留风险 / 待办：未在真实设备验证 DHCP 模式下保存配置（回退参数）的实际下发；DHCP 获取失败的设备 IP 显示 `0.0.0.0`（禁用态），属预期。
+- 关联记录：75
+
+---
+
+### [81] 修复 DHCP 客户端获取不到 IP 的三处缺陷
+- 时间：2026-12-09 16:03
+- 类型：缺陷修复
+- 触发来源：用户报告「单片机 DHCP 获取不到 IP 地址，网络环境没有问题」
+- 问题现象 / 需求描述：单片机配置为 DHCP 模式后无法获取 IP。
+- 根本原因：`netcfg.c` 的 DHCP 客户端存在三处缺陷：
+  1. **DISCOVER 报文 flags 未置广播标志位**：`dhcp_build()` 对 `p[10]`（flags）保持 0。DHCP 规范要求客户端在尚无 IP 时发 DISCOVER 须置广播位（0x8000），要求服务器广播回复；否则严格的路由器/服务器会单播回复到 `ciaddr`（0.0.0.0），客户端收不到 OFFER。
+  2. **上电即 DHCP 时 SIPR 未清零、状态误报 READY**：`netcfg_init()` 的 DHCP 分支只调用 `dhcp_start()`，未像 `netcfg_apply()` 的 DHCP 分支那样 `setSIPR(0)` 并清 `g_cfg.ip`；且 `g_cfg.status` 恒为 `NETCFG_ST_READY`，导致发现应答误报「正常」而非「DHCP 获取中」。
+  3. **DHCP 报文缓冲偏小**：`DHCP_PKT_SIZE=320`，服务器带较多选项的长 OFFER 可能被 `recvfrom` 截断，导致关键选项解析失败。
+- 改动位置：`Core/Src/netcfg.c`（`dhcp_build`、`netcfg_init`、`DHCP_PKT_SIZE`）
+- 改动内容：
+  1. `dhcp_build()`：`memset` 后增加 `p[10] = 0x80u`（flags 广播位）。
+  2. `netcfg_init()` DHCP 分支：增加 `setSIPR(s_zero)`、`memcpy(g_cfg.ip, s_zero, 4)`、`g_cfg.status = NETCFG_ST_DHCP_BUSY`，再 `dhcp_start()`。
+  3. `DHCP_PKT_SIZE` 320→548。
+- 影响范围：仅固件 DHCP 客户端（`netcfg.c`）；静态模式、发现协议、上位机均无改动。修复后 DHCP DISCOVER 广播发送、上电 DHCP 初始化、长 OFFER 解析更可靠。
+- 验证方式：`gcc -fsyntax-only` 对 `netcfg.c` 无 error；未上板验证 DHCP 实际获取 IP（需真实 DHCP 服务器环境抓包确认）。
+- 遗留风险 / 待办：需在真实设备 + DHCP 服务器环境下抓包确认 DISCOVER 发出、OFFER 收到、REQUEST/ACK 完整 DORA 流程；若仍失败，需进一步排查 W5500 链路状态、socket 7 与 HTTP 互斥时序、`dhcp_poll` 的 socket 打开时序。
+- 关联记录：80
+
+### [82] 修复异步定向查询 REPLY 覆盖用户正在编辑的 IP 导致静态 IP 下发为 0.0.0.0
+- 时间：2026-12-10（本轮对话）
+- 类型：缺陷修复
+- 触发来源：用户报告「改成静态 IP 后设备不改地址，重启后列表显示 0.0.0.0；子网掩码/网关/名称均能正常修改且重启生效，唯独 IP 变 0」
+- 问题现象 / 需求描述：在 IP 输入框输入新 IP（如 192.168.97.x）并点「保存配置」后，设备 ACK 正常返回，但重启后设备 IP 变为 0.0.0.0；而子网掩码、网关、名称均能正常修改且重启后生效。
+- 根本原因：上位机 `_show_detail()` 在异步定向查询的 REPLY 到达时，无条件用设备当前 IP 回填 `new_ip` 输入框。用户点选设备后 `_query_device()` 会发定向 DISCOVER，其 REPLY 稍后到达并覆盖用户刚输入的新 IP（回填为设备当前值 0.0.0.0 或旧 IP）；此时点「保存配置」读到的 `new_ip` 已被覆盖，导致下发的 IP 就是 0.0.0.0，设备 Flash 持久化的也是 0.0.0.0，重启后即为 0.0.0.0。SN/GW/名称因输入时机未命中该覆盖窗口而正常。
+- 改动位置：`host/device_finder.py`（`__init__`、`_build_ui`、新增 `_on_param_edit`、`_show_detail`、`save_config`）
+- 改动内容：
+  1. `__init__` 增加 `self._editing = False`（用户是否正在手动编辑参数输入框）。
+  2. `_build_ui` 给 IP/掩码/网关/名称四个输入框绑定 `<KeyPress>` → `_on_param_edit`；名称输入框由匿名 `ttk.Entry` 改为带引用 `self.name_entry`（原匿名 Entry 一行已删除，避免重复创建）。
+  3. 新增 `_on_param_edit()`：置 `self._editing = True`。
+  4. `_show_detail()`：`mac` 变化（切换设备）时强制回填并清 `_editing`；`_editing=True` 且未切换设备时，跳过 IP/掩码/网关/名称的回填，仅刷新通道视图。
+  5. `save_config()`：发出 SET_ALL 后置 `self._editing = False`，使后续 ACK/REPLY 可正常回填设备实际状态。
+- 影响范围：仅上位机 `host/device_finder.py`；固件无改动。修复后用户编辑参数期间不会被异步 REPLY 覆盖，静态 IP 可正确下发并持久化。
+- 验证方式：`python -m py_compile` 退出码 0；`read_lints` 无 error（仅既有类型注解缺失 warning，非本次引入）；未上板实测（需真机点选设备后输入新 IP 保存并重启确认 IP 不再变 0）。
+- 遗留风险 / 待办：`_editing` 依赖 `<KeyPress>` 事件置位，粘贴（鼠标右键/快捷键）若未触发 KeyPress 可能漏置位，需实测确认；建议后续对 `<FocusIn>`/剪贴板粘贴路径一并置位。
+- 关联记录：75、79
+
+### [83] 修复设备 IP 显示为 0.0.0.0 的真正根因：通道解析循环复用 ip_b 变量覆盖设备 IP
+- 时间：2026-12-10（本轮对话）
+- 类型：缺陷修复
+- 触发来源：用户报告列表 IP 始终 0.0.0.0，经固件串口诊断 `DBG before/after` 均显示 `mode=0 ip=192.168.97.138`，确认固件 `g_cfg.ip` 正确，问题在上位机显示环节
+- 问题现象 / 需求描述：上位机设备列表 IP 列始终显示 `0.0.0.0`，而固件串口诊断打印 `DBG before: mode=0 ip=192.168.97.138`、`DBG after : mode=0 ip=192.168.97.138`，证明固件网络参数（静态模式、IP=192.168.97.138）完全正确。
+- 根本原因：`host/device_finder.py` 的 `_on_reply()` 中，第 530 行用 `ip_b` 解包设备 IP（`REPLY_FMT` 的 32s 之后 4s），随后在第 548 行的通道解析循环里又把 `ip_b` 复用为「每通道 remote_ip」（`CH_ENTRY_FMT` 的 `mode/port/ip/rport/en` 中第 3 个 4s），覆盖了设备 IP。第 560 行 `'ip': socket.inet_ntoa(ip_b)` 读取的是被覆盖后的值——即最后一个通道的 `remote_ip`（UDP Server 默认 `0.0.0.0`），导致列表 IP 恒为 0.0.0.0。此缺陷由记录 77（协议升 v3、REPLY 上报通道扩展段）在 `_on_reply` 新增通道解析循环时引入，复用了既有 `ip_b` 变量名。SN/GW 用 `sn_b`/`gw_b`（未被通道循环覆盖）故显示正常，与现象吻合。
+- 改动位置：`host/device_finder.py`（`_on_reply` 通道解析循环，第 548/554 行）
+- 改动内容：通道循环内解包变量由 `ip_b` 改为独立局部变量 `ch_rip`，避免覆盖设备 IP：
+  - 修改前：`mode, port, ip_b, rport, en = struct.unpack(CH_ENTRY_FMT, ...)`；`'remote_ip': socket.inet_ntoa(ip_b)`
+  - 修改后：`mode, port, ch_rip, rport, en = struct.unpack(CH_ENTRY_FMT, ...)`；`'remote_ip': socket.inet_ntoa(ch_rip)`
+  - 第 560 行 `'ip': socket.inet_ntoa(ip_b)` 保持读取 REPLY 头解包出的设备 IP，不再受通道循环影响。
+- 影响范围：仅上位机 `host/device_finder.py` 的 `_on_reply()`；固件无改动。修复后列表 IP 正确显示设备实际 IP，通道 `remote_ip` 仍正确解析到各自通道。局部变量 `ch_rip` 与实例属性 `self.ch_rip`（通道编辑区 StringVar）同名但作用域不同，无冲突。
+- 验证方式：`python -m py_compile` 退出码 0；结合固件串口诊断（DBG 显示 ip=192.168.97.138）推断上位机此前显示 0.0.0.0 即为 `ip_b` 被覆盖所致；未上板实测（需重新运行上位机确认列表 IP 显示 192.168.97.138）。
+- 遗留风险 / 待办：需真机重新运行上位机验证列表 IP 恢复正常；建议后续对 `_on_reply` 内通道解析改用一次性命名或独立作用域，避免同类变量复用隐患。
+- 关联记录：77、82
+
+### [84] 临时诊断代码添加与清理（上电强设 IP + 串口打印，定位 IP 显示 0.0.0.0）
+- 时间：2026-12-10（本轮对话）
+- 类型：记录修正
+- 触发来源：为隔离「IP 显示 0.0.0.0」是固件问题还是上位机问题，临时在固件上电流程加诊断代码
+- 问题现象 / 需求描述：需要确认固件 `netcfg_apply`/`g_cfg.ip` 上电后实际值，以判定问题归属。
+- 根本原因：诊断需要。临时在 `main.c` 的 `discovery_init()` 后插入「上电强制 `netcfg_apply(静态, 192.168.97.138)` + `devcfg_save()`」，并用 `HAL_UART_Transmit` 在 USART1(115200) 打印 `netcfg_get()` 的 mode/ip。
+- 改动位置：`Core/Src/main.c`（`discovery_init()` 之后临时块；`#include <stdio.h>` 临时加入）
+- 改动内容：临时新增（后已整体删除，main.c 恢复原状）：上电强设 IP 与 `DBG before/after` 串口打印；`<stdio.h>` 供 `snprintf` 使用。诊断结论：串口打印 `DBG before: mode=0 ip=192.168.97.138`、`DBG after : mode=0 ip=192.168.97.138`，证明固件网络参数正确，问题在上位机显示（见记录 83）。随后删除临时块与 `<stdio.h>`，main.c 无残留（`grep` 临时测试/DBG/snprintf/t_ip 无匹配，`gcc -fsyntax-only` 无 error）。
+- 影响范围：`Core/Src/main.c` 最终无净改动（临时加又删）；固件功能不变。
+- 验证方式：`gcc -fsyntax-only` 无 error；`grep` 确认 `main.c` 无 `临时测试`/`DBG`/`snprintf`/`t_ip` 残留。
+- 遗留风险 / 待办：无
+- 关联记录：83
+
+### [85] 第四层（netch）文件规整到 ioLibrary/NetCh 目录
+- 时间：2026-12-10（本轮对话）
+- 类型：重构优化
+- 触发来源：用户需求「将网络中的第四层的文件全部规整到一个文件夹位置，放在 ioLibrary 的文件夹中，在里面创建一个第四层的文件夹，把相关的文件都存放在这个文件夹中」
+- 问题现象 / 需求描述：第四层网络通道（netch）的源文件 `netch.c`、头文件 `netch.h`、设计文档 `net_channel_design.md` 分散在 `Core/Src`、`Core/Inc`、`Core/docs` 三处，与 ioLibrary 其它网络层（Ethernet）不在一起，不利于集中管理。
+- 根本原因：第四层文件创建时未归入 ioLibrary 目录，沿用 `Core/Src`/`Core/Inc` 的通用位置。
+- 改动位置：
+  - `Core/Src/netch.c` → `Core/ioLibrary/NetCh/netch.c`
+  - `Core/Inc/netch.h` → `Core/ioLibrary/NetCh/netch.h`
+  - `Core/docs/net_channel_design.md` → `Core/ioLibrary/NetCh/net_channel_design.md`（`git mv` 保留历史）
+  - `MDK-ARM/NET_test.uvprojx`（netch.c 编译条目路径、include 路径）
+- 改动内容：
+  - 新建 `Core/ioLibrary/NetCh/` 目录，移入 netch.c、netch.h、net_channel_design.md 三个文件。
+  - `NET_test.uvprojx`：netch.c 的 `FilePath` `../Core/Src/netch.c` → `../Core/ioLibrary/NetCh/netch.c`；include 路径在 `../Core/ioLibrary/Ethernet/W5500` 之后新增 `../Core/ioLibrary/NetCh`，使 `#include "netch.h"` 仍可被 main.c/discovery.c 找到，无需改各文件的 include 语句。
+  - `net_socket.h`（socket 统一分配表，被 discovery/http_server/netcfg/netch 多模块引用）保持留在 `Core/Inc`，不随第四层移动。
+- 影响范围：第四层 netch 模块的物理位置；`netch.h` 的 include 依赖 main.c、discovery.c（通过 Keil include 路径解析，语句未改）；Keil 工程编译条目与 include 路径。`net_socket.h` 及引用它的模块不变。
+- 验证方式：`gcc -fsyntax-only` 对 `main.c`/`discovery.c`/`devcfg.c`/`ioLibrary/NetCh/netch.c` 均 error 数 0（带 `-IioLibrary/NetCh`）；`git mv` 后确认 NetCh 目录含 3 文件，原位置已空；`grep` 确认除 WORKLOG 历史记录外无代码/配置引用旧路径。
+- 遗留风险 / 待办：需在 Keil 中重新编译下载验证 netch 层功能不受影响；WORKLOG 历史记录中的旧路径（`Core/Src/netch.c` 等）为历史快照，按规则不回改。
+- 关联记录：61、62、65、68、71
+
+### [86] devcfg 默认配置宏化：设备名与通道默认值集中为宏定义
+- 时间：2026-12-10（本轮对话）
+- 类型：重构优化
+- 触发来源：用户需求「flash 中没有配置的情况下，做一个默认的选项，保存在宏定义中；之前有配置宏定义的文件就放在那里，没有对应文件就创建一个专门管理配置的文件」
+- 问题现象 / 需求描述：Flash 无有效配置（未写入/校验失败）时的默认值中，网络参数（IP/掩码/网关/DNS）已是 `w5500_port.h` 的 `NET_*_ADDR` 宏，但设备名与默认通道（CH3/CH4 的模式/端口/使能）仍硬编码在 `devcfg_default()` 函数体内，不利于统一修改。
+- 根本原因：默认设备名、默认通道参数创建时未抽成宏，散落在函数体中。
+- 改动位置：`Core/Src/devcfg.c`（顶部默认配置宏区、`devcfg_default()` 函数体）
+- 改动内容：
+  - 顶部新增「默认配置宏」区：`DEVCFG_DEF_NAME_LEN=23`、`DEVCFG_DEF_NAME="STM32F103-W5500-WebFont"`、`DEVCFG_DEF_CH3_MODE/PORT/ENABLE`、`DEVCFG_DEF_CH4_MODE/PORT/ENABLE`。
+  - `devcfg_default()` 内 `memcpy(cfg->name, "STM32F103-W5500-WebFont", 23)` → `memcpy(cfg->name, DEVCFG_DEF_NAME, DEVCFG_DEF_NAME_LEN)`；CH3/CH4 的 mode/port/enable 改为引用 `DEVCFG_DEF_CH3_*`/`DEVCFG_DEF_CH4_*`。
+  - 网络参数宏沿用 `w5500_port.h` 的 `NET_IP_ADDR`/`NET_MASK_ADDR`/`NET_GW_ADDR`/`NET_DNS_ADDR`（已有配置宏文件，不新建）。
+- 影响范围：仅 `Core/Src/devcfg.c`；默认配置取值不变（功能等价重构）。修改默认设备名/通道参数只需改顶部宏区。
+- 验证方式：`gcc -fsyntax-only` 对 `devcfg.c` error 数 0。
+- 遗留风险 / 待办：无
+- 关联记录：51
+
+---
+
+### [87] 修复 netch 通道 proto 字段未赋值导致 UDP 判断恒为假的隐患
+- 时间：2026-12-10（本轮对话）
+- 类型：缺陷修复
+- 触发来源：可移植性分析中发现的关联问题（`netch_chan_t.proto` 字段疑似从未赋值却被读取）
+- 问题现象 / 需求描述：`netch_chan_t` 结构体含独立字段 `proto`，但全代码库无任何赋值点；而 `netch_rx_ready()`（原第 228 行）与 `netch_tx_set_peer()`（原第 362 行）读取 `c->proto == Sn_MR_UDP` 做 UDP 判断。因字段恒为 0 且 `Sn_MR_UDP == 0x02`，判断恒为假，导致：UDP 通道的「伪头解析」分支（`netch_rx_ready`）与「设置发送目标」分支（`netch_tx_set_peer`）永远不进入，透传时对端地址解析失效。
+- 根本原因：冗余字段 `proto` 与配置字段 `cfg.proto` 并存，代码只维护了 `cfg.proto` 却读 `proto`，字段失配。
+- 改动位置：`Core/ioLibrary/NetCh/netch.c`（结构体定义、`netch_rx_ready`、`netch_tx_set_peer`）
+- 改动内容：
+  - `netch_chan_t` 删除冗余字段 `uint8_t proto;`（原第 39 行）。
+  - `netch_rx_ready`：`if ((c->proto == Sn_MR_UDP) && (rsr >= 8u))` → `if ((c->cfg.proto == Sn_MR_UDP) && (rsr >= 8u))`。
+  - `netch_tx_set_peer`：`(c->proto != Sn_MR_UDP)` → `(c->cfg.proto != Sn_MR_UDP)`。
+- 影响范围：`Core/ioLibrary/NetCh/netch.c`；UDP 通道的接收伪头解析与透传目标设置恢复正常，TCP 通道行为不变（`cfg.proto` 恒为 `Sn_MR_TCP`）。
+- 验证方式：`gcc -fsyntax-only`（`-DSTM32F103xB -DUSE_HAL_DRIVER`）对 `netch.c` 编译 error 数 0；grep 确认 `proto` 字段无残留引用、所有读取均指向 `cfg.proto`。未上板实测（需 Keil 重新编译下载验证 UDP 透传对端地址）。
+- 遗留风险 / 待办：UDP 伪头解析与透传目标设置行为需上板回归验证；此前因字段失配，UDP 透传实际从未走对端地址分支，修复后行为可能变化。
+- 关联记录：无
+
+---
+
+### [88] netch 模块瘦身：删除未使用的 API 与冗余字段
+- 时间：2026-12-10（本轮对话）
+- 类型：重构优化
+- 触发来源：用户需求「对代码瘦身，把没有使用的部分清除」
+- 问题现象 / 需求描述：`netch.c`/`netch.h` 中存在多个无任何调用方的公开 API 与冗余定义，增加维护负担。
+- 根本原因：历史迭代遗留的未接线接口。
+- 改动位置：`Core/ioLibrary/NetCh/netch.c`、`Core/ioLibrary/NetCh/netch.h`
+- 改动内容（删除项，均经全库 grep 确认无调用方）：
+  - `netch_switch()`（netch.c + netch.h 声明）——无调用方。
+  - `netch_rx_getc()`（netch.c + netch.h 声明）——无调用方。
+  - `netch_stat()`（netch.c 函数体 + netch.h 声明）——无调用方。
+  - `netch_stat_t` 结构体定义（netch.h）——仅被已删除的 `netch_stat` 使用。
+  - `NETCH_BRIDGE_PORT_A` / `NETCH_BRIDGE_PORT_B` 宏（netch.h）——透传端口实际来自 devcfg，无引用。
+  - `netch_chan_t.proto` 字段（见记录 87，一并删除）。
+  - 头部注释同步：删除「冗余切换」相关过时表述。
+- 影响范围：仅 `netch` 模块内部；被删除符号均无跨模块引用，对外接口（`netch_init/open/close/failover/poll`、`rx_ready/rx_count/rx_read`、`tx_free/write/flush/done/set_peer`、`bridge_start/bridge_poll`）保持不变。`netch.c` 由 519 行减至 470 行。
+- 验证方式：全库 grep 确认删除符号无调用方；`gcc -fsyntax-only`（`-DSTM32F103xB -DUSE_HAL_DRIVER`）对 `netch.c` 编译 error 数 0，无新增 warning。
+- 遗留风险 / 待办：无
+- 关联记录：87
+
+---
+
+### [89] 上位机 device_finder.py 用 PyInstaller 打包为单文件 exe 并上传 GitHub
+- 时间：2026-12-11 11:57（本轮对话）
+- 类型：功能新增
+- 触发来源：用户需求「python 打包一个 exe 的文件，上传 github」
+- 问题现象 / 需求描述：`host/device_finder.py` 为 tkinter GUI 上位机，需分发免安装可执行文件，并纳入 GitHub 版本库。
+- 根本原因：无（新增交付形态）。
+- 改动位置：`find_dev/host/dist/DeviceFinder.exe`（新增）、`find_dev/host/DeviceFinder.spec`（PyInstaller 自动生成）、`find_dev/Core/WORKLOG.md`
+- 改动内容：
+  - 打包前 `python -m py_compile device_finder.py` 校验通过；grep 确认脚本仅依赖标准库（`queue/random/socket/struct/threading/time/tkinter`），无外部资源文件读取，单文件打包无资源缺失风险。
+  - 执行 `python -m PyInstaller --onefile --windowed --name DeviceFinder --distpath dist --workpath build --specpath . device_finder.py`，退出码 0，产出 `dist/DeviceFinder.exe` 约 11 MB。
+  - `git add find_dev/host/dist/DeviceFinder.exe` 后以 `git commit -- <path>` 精确提交（提交 `981fd77`），不波及其它未暂存改动。
+  - `git push origin master` 成功：`74136a1..981fd77 master -> master`。
+- 影响范围：新增一个二进制分发产物；源码 `device_finder.py` 未修改，运行逻辑不变。
+- 验证方式：PyInstaller 构建日志 `Build complete!`、退出码 0；`git status -sb` 显示 `## master...origin/master` 无 ahead/behind；`git ls-files find_dev/host/dist/` 确认 exe 已跟踪。
+- 遗留风险 / 待办：exe 未在干净环境双击实测启动（仅完成构建与语法校验）；11 MB 二进制已进入 git 历史，后续版本更新会持续增大仓库体积，如需控制体积可改用 Releases 附件分发。
+- 关联记录：90
+
+---
+
+### [90] .gitignore 排除 PyInstaller 中间产物 build/ 目录
+- 时间：2026-12-11 11:57（本轮对话）
+- 类型：配置调整
+- 触发来源：打包过程产生 `find_dev/host/build/`（14 MB 中间产物），需防止误提交
+- 问题现象 / 需求描述：PyInstaller 在 `host/build/` 生成约 14 MB 临时文件，若整体 `git add host/` 会连带提交，污染仓库。
+- 根本原因：原 `.gitignore` 仅覆盖 Keil 产物与 `__pycache__`，未覆盖 PyInstaller 工作目录。
+- 改动位置：`NET_test/.gitignore`（仓库根，新增第 51-52 行）
+- 改动内容：追加段落「# ---- PyInstaller 打包中间产物（仅提交最终 dist/*.exe）----」及规则 `find_dev/host/build/`。
+- 影响范围：仅影响 git 忽略行为；`find_dev/host/dist/` 未被忽略，exe 仍可正常提交。
+- 验证方式：`git check-ignore -v host/build/` 命中 `.gitignore:52`；`git check-ignore -v host/dist/DeviceFinder.exe` 未命中（确认 exe 不被误忽略）。
+- 遗留风险 / 待办：无
+- 关联记录：89
+
 ---
 
 ## 变更汇总表
@@ -988,6 +1558,37 @@
 | 57 | 重构优化 | 提升可移植性：LED 可裁剪与遗留 MAC 宏清理 | `Core/Src/discovery.c`, `Core/Inc/w5500_port.h` | 已完成 |
 | 58 | 配置调整 | 归档当前进度到 Git 并补充 Python 缓存忽略规则 | `.gitignore`, `Core/WORKLOG.md`, Git 提交历史 | 已完成 |
 | 59 | 配置调整 | 新增第四层网络通道管理设计文档（草案） | `Core/docs/net_channel_design.md` | 已完成 |
+| 60 | 配置调整 | 备份第四层设计草案与 Keil 工程状态到 Git（6b8e42f） | Git 提交历史 | 已完成 |
+| 61 | 功能新增 | 实现第四层网络通道管理代码框架（netch） | `Core/Inc/netch.h`, `Core/Src/netch.c`, `MDK-ARM/NET_test.uvprojx` | 已完成 |
+| 62 | 功能新增 | 新增两个通道的双向 UDP 透传 | `Core/Inc/netch.h`, `Core/Src/netch.c`, `Core/Src/main.c` | 已完成 |
+| 63 | 功能新增 | 上位机新增通道配置文件与配置界面 | `host/device_finder.py`, `host/channels.json` | 已完成 |
+| 64 | 缺陷修复 | 修复上位机通道配置的静态类型检查错误 | `host/device_finder.py` | 已完成 |
+| 65 | 重构优化 | 通道 1~6 与 socket 1~6 一一对应，移除服务通道与冗余轮换 | `Core/Inc/netch.h`, `Core/Src/netch.c` | 已完成 |
+| 66 | 功能新增 | sock7 服务复用：DHCP 优先、HTTP 避让 | `Core/Inc/net_socket.h`, `Core/Inc/netcfg.h`, `Core/Src/netcfg.c`, `Core/Src/http_server.c` | 已完成 |
+| 67 | 重构优化 | 上位机通道配置改为 6 通道 CH1~CH6 | `host/device_finder.py`, `host/channels.json` | 已完成 |
+| 68 | 功能新增 | 固件 netch 增加 TCP/UDP 客户端与服务端角色配置 | `Core/Inc/netch.h`, `Core/Src/netch.c` | 已完成 |
+| 69 | 功能新增 | 上位机通道配置增加角色与远端地址 | `host/device_finder.py`, `host/channels.json` | 已完成 |
+| 70 | 重构优化 | 调整上位机界面比例，通道配置完整显示 | `host/device_finder.py` | 已完成 |
+| 71 | 缺陷修复 | 修复 TCP 通道无法建立连接的状态机缺陷 | `Core/Src/netch.c` | 已完成 |
+| 72 | 功能新增 | 实现通道配置下发协议 SET_CH 与 Flash 持久化 | `Core/Inc/devcfg.h`, `Core/Src/devcfg.c`, `Core/Src/discovery.c`, `Core/Src/main.c`, `host/device_finder.py` | 已完成 |
+| 73 | 重构优化 | 上位机布局改为 place 自由模式并建立坐标参考文档 | `host/device_finder.py`, `host/UI_LAYOUT.md` | 已完成 |
+| 74 | 重构优化 | 设备列表精简展示列并统一 session/seq 自增 | `host/device_finder.py` | 已完成 |
+| 75 | 功能新增 | 选中设备时定向查询并回填最新配置 | `host/device_finder.py` | 已完成 |
+| 76 | 重构优化 | 通道配置重构为单一 mode 字段并精简界面 | `host/device_finder.py`, `host/channels.json`, `Core/Inc/devcfg.h`, `Core/Src/devcfg.c`, `Core/Src/discovery.c`, `Core/Src/main.c` | 已完成 |
+| 77 | 功能新增 | 协议升 v3：REPLY 上报通道数，通道区跟随选中设备 | `host/device_finder.py`, `Core/Src/discovery.c` | 已完成 |
+| 78 | 缺陷修复 | 取消自动轮询广播并修复保存配置按钮显示 | `host/device_finder.py` | 已完成 |
+| 79 | 缺陷修复 | 修复点选设备后反复定向查询导致界面卡死 | `host/device_finder.py` | 已完成 |
+| 80 | 功能新增 | 选择 DHCP 时禁用 IP/掩码/网关输入框 | `host/device_finder.py` | 已完成 |
+| 81 | 缺陷修复 | 修复 DHCP 客户端获取不到 IP 的三处缺陷 | `Core/Src/netcfg.c` | 已完成 |
+| 82 | 缺陷修复 | 修复异步 REPLY 覆盖用户编辑的 IP 导致静态 IP 下发为 0 | `host/device_finder.py` | 已完成 |
+| 83 | 缺陷修复 | 修复通道解析循环复用 ip_b 覆盖设备 IP 导致列表显示 0.0.0.0 | `host/device_finder.py` | 已完成 |
+| 84 | 记录修正 | 临时诊断代码添加与清理（上电强设 IP + 串口打印） | `Core/Src/main.c` | 已完成 |
+| 85 | 重构优化 | 第四层 netch 文件规整到 ioLibrary/NetCh 目录 | `Core/ioLibrary/NetCh/*`, `MDK-ARM/NET_test.uvprojx` | 已完成 |
+| 86 | 重构优化 | devcfg 默认配置宏化（设备名与通道默认值集中为宏） | `Core/Src/devcfg.c` | 已完成 |
+| 87 | 缺陷修复 | 修复 netch 通道 proto 字段未赋值导致 UDP 判断恒为假 | `Core/ioLibrary/NetCh/netch.c` | 已完成 |
+| 88 | 重构优化 | netch 模块瘦身，删除未使用的 switch/rx_getc/stat/端口宏等 | `Core/ioLibrary/NetCh/netch.c`, `Core/ioLibrary/NetCh/netch.h` | 已完成 |
+| 89 | 功能新增 | 上位机打包单文件 DeviceFinder.exe 并推送 GitHub | `find_dev/host/dist/DeviceFinder.exe`, `find_dev/host/DeviceFinder.spec` | 已完成 |
+| 90 | 配置调整 | .gitignore 排除 PyInstaller 中间产物 build/ | `NET_test/.gitignore` | 已完成 |
 
 ## 当前累计改动清单
 
@@ -1083,3 +1684,56 @@
 | 58 | 配置调整 | 归档当前进度到 Git 并补充 Python 缓存忽略规则 | `.gitignore`, `Core/WORKLOG.md`, Git 提交历史 | 已完成 |
 
 | 59 | 配置调整 | 新增第四层网络通道管理设计文档（草案） | `Core/docs/net_channel_design.md` | 已完成 |
+
+| 60 | 配置调整 | 备份第四层设计草案与 Keil 工程状态到 Git（6b8e42f） | Git 提交历史 | 已完成 |
+
+| 61 | 功能新增 | 实现第四层网络通道管理代码框架（netch） | `Core/Inc/netch.h`, `Core/Src/netch.c`, `MDK-ARM/NET_test.uvprojx` | 已完成 |
+
+| 62 | 功能新增 | 新增两个通道的双向 UDP 透传 | `Core/Inc/netch.h`, `Core/Src/netch.c`, `Core/Src/main.c` | 已完成 |
+
+| 63 | 功能新增 | 上位机新增通道配置文件与配置界面 | `host/device_finder.py`, `host/channels.json` | 已完成 |
+
+| 64 | 缺陷修复 | 修复上位机通道配置的静态类型检查错误 | `host/device_finder.py` | 已完成 |
+
+| 65 | 重构优化 | 通道 1~6 与 socket 1~6 一一对应，移除服务通道与冗余轮换 | `Core/Inc/netch.h`, `Core/Src/netch.c` | 已完成 |
+
+| 66 | 功能新增 | sock7 服务复用：DHCP 优先、HTTP 避让 | `Core/Inc/net_socket.h`, `Core/Inc/netcfg.h`, `Core/Src/netcfg.c`, `Core/Src/http_server.c` | 已完成 |
+
+| 67 | 重构优化 | 上位机通道配置改为 6 通道 CH1~CH6 | `host/device_finder.py`, `host/channels.json` | 已完成 |
+
+| 68 | 功能新增 | 固件 netch 增加 TCP/UDP 客户端与服务端角色配置 | `Core/Inc/netch.h`, `Core/Src/netch.c` | 已完成 |
+
+| 69 | 功能新增 | 上位机通道配置增加角色与远端地址 | `host/device_finder.py`, `host/channels.json` | 已完成 |
+
+| 70 | 重构优化 | 调整上位机界面比例，通道配置完整显示 | `host/device_finder.py` | 已完成 |
+
+| 71 | 缺陷修复 | 修复 TCP 通道无法建立连接的状态机缺陷 | `Core/Src/netch.c` | 已完成 |
+
+| 72 | 功能新增 | 实现通道配置下发协议 SET_CH 与 Flash 持久化 | `Core/Inc/devcfg.h`, `Core/Src/devcfg.c`, `Core/Src/discovery.c`, `Core/Src/main.c`, `host/device_finder.py` | 已完成 |
+
+| 73 | 重构优化 | 上位机布局改为 place 自由模式并建立坐标参考文档 | `host/device_finder.py`, `host/UI_LAYOUT.md` | 已完成 |
+
+| 74 | 重构优化 | 设备列表精简展示列并统一 session/seq 自增 | `host/device_finder.py` | 已完成 |
+
+| 75 | 功能新增 | 选中设备时定向查询并回填最新配置 | `host/device_finder.py` | 已完成 |
+
+| 76 | 重构优化 | 通道配置重构为单一 mode 字段并精简界面 | `host/device_finder.py`, `host/channels.json`, `Core/Inc/devcfg.h`, `Core/Src/devcfg.c`, `Core/Src/discovery.c`, `Core/Src/main.c` | 已完成 |
+
+| 77 | 功能新增 | 协议升 v3：REPLY 上报通道数，通道区跟随选中设备 | `host/device_finder.py`, `Core/Src/discovery.c` | 已完成 |
+
+| 78 | 缺陷修复 | 取消自动轮询广播并修复保存配置按钮显示 | `host/device_finder.py` | 已完成 |
+
+| 79 | 缺陷修复 | 修复点选设备后反复定向查询导致界面卡死 | `host/device_finder.py` | 已完成 |
+
+| 80 | 功能新增 | 选择 DHCP 时禁用 IP/掩码/网关输入框 | `host/device_finder.py` | 已完成 |
+
+| 81 | 缺陷修复 | 修复 DHCP 客户端获取不到 IP 的三处缺陷 | `Core/Src/netcfg.c` | 已完成 |
+| 82 | 缺陷修复 | 修复异步 REPLY 覆盖用户编辑的 IP 导致静态 IP 下发为 0 | `host/device_finder.py` | 已完成 |
+| 83 | 缺陷修复 | 修复通道解析循环复用 ip_b 覆盖设备 IP 导致列表显示 0.0.0.0 | `host/device_finder.py` | 已完成 |
+| 84 | 记录修正 | 临时诊断代码添加与清理（上电强设 IP + 串口打印） | `Core/Src/main.c` | 已完成 |
+| 85 | 重构优化 | 第四层 netch 文件规整到 ioLibrary/NetCh 目录 | `Core/ioLibrary/NetCh/*`, `MDK-ARM/NET_test.uvprojx` | 已完成 |
+| 86 | 重构优化 | devcfg 默认配置宏化（设备名与通道默认值集中为宏） | `Core/Src/devcfg.c` | 已完成 |
+| 87 | 缺陷修复 | 修复 netch 通道 proto 字段未赋值导致 UDP 判断恒为假 | `Core/ioLibrary/NetCh/netch.c` | 已完成 |
+| 88 | 重构优化 | netch 模块瘦身，删除未使用的 switch/rx_getc/stat/端口宏等 | `Core/ioLibrary/NetCh/netch.c`, `Core/ioLibrary/NetCh/netch.h` | 已完成 |
+| 89 | 功能新增 | 上位机打包单文件 DeviceFinder.exe 并推送 GitHub | `find_dev/host/dist/DeviceFinder.exe`, `find_dev/host/DeviceFinder.spec` | 已完成 |
+| 90 | 配置调整 | .gitignore 排除 PyInstaller 中间产物 build/ | `NET_test/.gitignore` | 已完成 |
